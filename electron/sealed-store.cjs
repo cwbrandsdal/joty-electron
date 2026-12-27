@@ -5,7 +5,7 @@
 // kept as joty-sealed.bin.bak.
 const fsp = require("node:fs/promises");
 const path = require("node:path");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 
 const MAX_PAYLOAD_CHARS = 64 * 1024 * 1024;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -73,4 +73,35 @@ function createSealedStore({ file, safeStorage }) {
   return { read, write };
 }
 
-module.exports = { createSealedStore };
+// One write chain per file, even across consecutive renderer instances.
+function createSealedProfiles({ directory, safeStorage, currentOwner }) {
+  const legacy = path.join(directory, "joty-sealed.bin");
+  const stores = new Map();
+  return {
+    async hasLegacy() {
+      try {
+        await fsp.access(legacy);
+        return true;
+      } catch (error) {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      }
+    },
+    get(owner, namespace) {
+      if (!owner || owner !== currentOwner()) throw new Error("The signed-in account changed.");
+      if (
+        namespace !== "" &&
+        namespace !== createHash("sha256").update(owner).digest("hex").slice(0, 32)
+      ) {
+        throw new Error("Invalid sealed storage profile.");
+      }
+      if (!stores.has(namespace)) {
+        const file = namespace ? path.join(directory, `joty-sealed.${namespace}.bin`) : legacy;
+        stores.set(namespace, createSealedStore({ file, safeStorage }));
+      }
+      return stores.get(namespace);
+    },
+  };
+}
+
+module.exports = { createSealedStore, createSealedProfiles };

@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { startTransition, useEffect, useMemo, useState } from "react";
 import { setTokenProvider } from "@/api/client";
 import { JotyAuthProvider, type JotyAuthState } from "@/auth/joty-auth";
 import { getSafeAuthReturnTo } from "@/lib/auth-return";
+import { reloadSafely } from "@/lib/app-reload";
+import { selectStorageProfile, stopProfileRequests } from "@/lib/storage-profile";
+import { installSyncDiagnostics } from "./diagnostics";
 import type { DesktopAuthState } from "./electron-api";
 
 const NO_BRIDGE: DesktopAuthState = {
@@ -16,24 +19,60 @@ const NO_BRIDGE: DesktopAuthState = {
  * and hands the API client a token getter.
  */
 export function DesktopAuthProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<DesktopAuthState | null>(() =>
-    window.joty?.auth ? null : NO_BRIDGE,
-  );
+  const [state, setState] = useState<DesktopAuthState | null>(() => {
+    const desktop = window.joty;
+    if (!desktop?.auth) return NO_BRIDGE;
+    return desktop.window === "capture" ? desktop.auth.peekState() : null;
+  });
 
   useEffect(() => {
-    const bridge = window.joty?.auth;
-    if (!bridge) return;
+    const desktop = window.joty;
+    const bridge = desktop?.auth;
+    if (!desktop || !bridge) return;
 
-    let cancelled = false;
-    // The initial state comes straight from the persisted session, so this
-    // resolves without any network round trip.
-    void bridge.getState().then((initial) => {
-      if (!cancelled) setState(initial);
-    });
-    const unsubscribe = bridge.onState(setState);
+    let generation = 0;
+    let owner: string | undefined;
+    const accept = async (next: DesktopAuthState) => {
+      const sequence = ++generation;
+      const id = next.user?.id;
+      if (desktop.window === "main" && owner && id !== owner) {
+        // Stores and subscriptions belong to one account for the lifetime
+        // of this renderer. Rescue local edits before dropping them.
+        stopProfileRequests();
+        void reloadSafely();
+        return;
+      }
+      owner = id;
+      if (id && desktop.window === "main") {
+        const selected = await selectStorageProfile(id, desktop.sealed.hasLegacy);
+        if (generation !== sequence) return;
+        if (!selected) {
+          void reloadSafely();
+          return;
+        }
+        installSyncDiagnostics(desktop);
+        // Keep the loading screen while the lazy notes route resolves. A
+        // synchronous reveal would mount a second Suspense fallback first.
+        startTransition(() => setState(next));
+        return;
+      }
+      setState(next);
+    };
+    // An auth notification is newer than an outstanding initial IPC reply.
+    const unsubscribe = bridge.onState(accept);
+    // Read again after subscribing to include an account switch during mount.
+    const snapshot = desktop.window === "capture" ? desktop.auth.peekState() : null;
+    if (snapshot) void accept(snapshot);
+    else
+      void bridge.getState().then((initial) => {
+        if (generation === 0) void accept(initial);
+      });
 
     setTokenProvider(async () => {
-      const result = await bridge.getAccessToken();
+      const id = owner;
+      if (!id) return "";
+      const result = await bridge.getAccessToken(id);
+      if (owner !== id) throw new TypeError("The signed-in account changed");
       if (result.token) return result.token;
       if (result.transient) {
         // Session intact but no usable token right now (offline / WorkOS
@@ -45,7 +84,8 @@ export function DesktopAuthProvider({ children }: { children: React.ReactNode })
     });
 
     return () => {
-      cancelled = true;
+      generation++;
+      owner = undefined;
       unsubscribe();
       setTokenProvider(null);
     };
@@ -57,10 +97,11 @@ export function DesktopAuthProvider({ children }: { children: React.ReactNode })
       isLoading: state === null,
       authError: state?.error ?? null,
       signIn(returnTo?: string) {
-        return window.joty?.auth?.signIn(getSafeAuthReturnTo(returnTo) ?? "/notes");
+        if (window.joty?.window === "main")
+          return window.joty.auth.signIn(getSafeAuthReturnTo(returnTo) ?? "/notes");
       },
       signOut() {
-        return window.joty?.auth?.signOut();
+        if (window.joty?.window === "main") return window.joty.auth.signOut();
       },
     }),
     [state],
