@@ -52,6 +52,16 @@ function removeFileWatch(watchId) {
 }
 
 let captureVisible = false;
+let pendingAuthState = null;
+function getAuthState() {
+  if (!pendingAuthState) {
+    const req = invoke("joty:auth-get-state").finally(() => {
+      if (pendingAuthState === req) pendingAuthState = null;
+    });
+    pendingAuthState = req;
+  }
+  return pendingAuthState;
+}
 const api = {
   version: arg("joty-version") ?? "",
   /** "main" or "capture". */
@@ -200,7 +210,7 @@ const api = {
 
   // --- Authentication (owned by the main process; see electron/auth.cjs) ---
   auth: {
-    getState: () => invoke("joty:auth-get-state"),
+    getState: getAuthState,
     getAccessToken: (owner) => invoke("joty:auth-get-access-token", owner),
     signIn: (returnTo) => invoke("joty:auth-sign-in", returnTo),
     signOut: () => invoke("joty:auth-sign-out"),
@@ -242,19 +252,32 @@ function captureBridge() {
   // account switch always wins over a late initial reply.
   const { getState, getAccessToken, onState } = api.auth;
   let state = null;
+  let initialPending = null;
   onState((next) => {
     state = next;
+    initialPending = null;
   });
-  void getState()
-    .then((initial) => {
-      state ??= initial;
+  const initial = getState()
+    .then((value) => {
+      state ??= value;
+      return state;
     })
-    .catch(() => {});
+    .finally(() => {
+      if (initialPending === initial) initialPending = null;
+    });
+  initialPending = initial;
+  void initial.catch(() => {});
+  const sharedGetState = () =>
+    initialPending ??
+    getState().then((value) => {
+      state ??= value;
+      return state;
+    });
   const { request, done, close, onShow, onHide } = api.capture;
   return {
     window: "capture",
     version: api.version,
-    auth: { getState, getAccessToken, onState, peekState: () => state },
+    auth: { getState: sharedGetState, getAccessToken, onState, peekState: () => state },
     capture: { request, done, close, onShow, onHide },
     screenClip: api.screenClip,
     ocr: api.ocr,

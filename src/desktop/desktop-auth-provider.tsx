@@ -7,6 +7,16 @@ import { selectStorageProfile, stopProfileRequests } from "@/lib/storage-profile
 import { installSyncDiagnostics } from "./diagnostics";
 import type { DesktopAuthState } from "./electron-api";
 
+const sameAuth = (a: DesktopAuthState | null, b: DesktopAuthState) =>
+  !!a &&
+  a.status === b.status &&
+  a.error === b.error &&
+  a.user?.id === b.user?.id &&
+  a.user?.email === b.user?.email &&
+  a.user?.firstName === b.user?.firstName &&
+  a.user?.lastName === b.user?.lastName &&
+  a.user?.profilePictureUrl === b.user?.profilePictureUrl;
+
 const NO_BRIDGE: DesktopAuthState = {
   status: "signed-out",
   user: null,
@@ -53,25 +63,55 @@ export function DesktopAuthProvider({ children }: { children: React.ReactNode })
         installSyncDiagnostics(desktop);
         // Keep the loading screen while the lazy notes route resolves. A
         // synchronous reveal would mount a second Suspense fallback first.
-        startTransition(() => setState(next));
+        startTransition(() => setState((prev) => (sameAuth(prev, next) ? prev : next)));
         return;
       }
-      setState(next);
+      setState((prev) => (sameAuth(prev, next) ? prev : next));
     };
     // An auth notification is newer than an outstanding initial IPC reply.
     const unsubscribe = bridge.onState(accept);
     // Read again after subscribing to include an account switch during mount.
     const snapshot = desktop.window === "capture" ? desktop.auth.peekState() : null;
     if (snapshot) void accept(snapshot);
-    else
-      void bridge.getState().then((initial) => {
-        if (generation === 0) void accept(initial);
-      });
+    else {
+      const loadInitial = (retry: boolean) => {
+        void bridge.getState().then(
+          (initial) => {
+            if (generation === 0) void accept(initial);
+          },
+          () => {
+            if (generation !== 0) return;
+            if (retry) loadInitial(false);
+            else
+              setState(
+                (prev) =>
+                  prev ?? {
+                    status: "signed-out",
+                    user: null,
+                    error: "Could not read desktop authentication state.",
+                  },
+              );
+          },
+        );
+      };
+      loadInitial(true);
+    }
 
     setTokenProvider(async () => {
       const id = owner;
       if (!id) return "";
-      const result = await bridge.getAccessToken(id);
+      let result: { token: string | null; transient?: boolean };
+      try {
+        result = await bridge.getAccessToken(id);
+      } catch (error) {
+        if (
+          owner !== id ||
+          /^The signed-in account changed\.?$/.test(error instanceof Error ? error.message : "")
+        ) {
+          throw new TypeError("The signed-in account changed");
+        }
+        throw error;
+      }
       if (owner !== id) throw new TypeError("The signed-in account changed");
       if (result.token) return result.token;
       if (result.transient) {
