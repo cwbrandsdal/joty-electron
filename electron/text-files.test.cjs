@@ -24,7 +24,8 @@ const {
 function dir(t) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "joty-text-test-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  return directory;
+  // Match the real paths passed to the open and rename hooks, even with a short Windows TEMP path.
+  return fs.realpathSync.native(directory);
 }
 
 function fixture(t, bytes, name = "example file.txt") {
@@ -641,6 +642,8 @@ test("writeTextFile baseline captures pre-rename stat so an immediate same-size 
     if (!injected && path.resolve(String(dst)).toLowerCase() === path.resolve(file).toLowerCase()) {
       injected = true;
       fs.writeFileSync(file, "EXTRNL\n", "utf8");
+      const changed = new Date("2000-01-01T00:00:01Z");
+      fs.utimesSync(file, changed, changed);
     }
   };
   t.after(() => {
@@ -648,6 +651,7 @@ test("writeTextFile baseline captures pre-rename stat so an immediate same-size 
   });
 
   const written = await writeTextFile(file, "JOTY!!\n", { encoding: "UTF-8", eol: "LF" });
+  assert.ok(injected, "the rename hook must simulate the external write");
   const diskStat = fs.statSync(file);
   assert.equal(fs.readFileSync(file, "utf8"), "EXTRNL\n");
   assert.equal(written.baseline.probe, probeHash(Buffer.from("JOTY!!\n")));

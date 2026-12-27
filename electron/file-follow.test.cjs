@@ -833,7 +833,9 @@ test(">50 MB BOM-less UTF-8 file ending mid-character repairs on append without 
 
 test("reopened follower reconciles immediately, preserves removed state, clears debounce on rebase, and detects a same-size overwrite after rename", async (t) => {
   const fsp = require("node:fs/promises");
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "joty-follow-reopen-"));
+  // The rename hook below compares against the canonical path used by writeTextFile.
+  const tempRoot = fs.realpathSync.native(os.tmpdir());
+  const directory = fs.mkdtempSync(path.join(tempRoot, "joty-follow-reopen-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
 
   // immediate reconciliation even with production pollMs = 1000.
@@ -926,6 +928,8 @@ test("reopened follower reconciles immediately, preserves removed state, clears 
     if (!injected && path.resolve(String(dst)).toLowerCase() === path.resolve(f2).toLowerCase()) {
       injected = true;
       fs.writeFileSync(f2, "EXTRNL\n", "utf8");
+      const changed = new Date("2000-01-01T00:00:01Z");
+      fs.utimesSync(f2, changed, changed);
     }
   };
   t.after(() => {
@@ -933,6 +937,7 @@ test("reopened follower reconciles immediately, preserves removed state, clears 
   });
   const written2 = await writeTextFile(f2, "JOTY!!\n", { encoding: "UTF-8", eol: "LF" });
   fsp.rename = origRename;
+  assert.ok(injected, "the rename hook must simulate the external write");
 
   const ev2 = [];
   const fol2 = createFollower(f2, {

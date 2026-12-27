@@ -14,7 +14,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function mkTmp(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
+  // The main process resolves paths before invoking the file operations under test.
+  return fs.realpathSync.native(dir);
 }
 
 async function waitFor(pred, timeoutMs = 4000, stepMs = 15) {
@@ -383,7 +384,7 @@ test("joty:files-write suppresses self-echo even under rename delay and resumes 
   t.after(() => off());
   await sleep(50);
 
-  // Inject an 80ms delay right after fsp.rename (before writeTextFile resolves and main rebases).
+  // Delay the rename reply before writeTextFile resolves and main rebases.
   const origRename = fsp.rename;
   let delayed = false;
   fsp.rename = async function (src, dst) {
@@ -399,6 +400,7 @@ test("joty:files-write suppresses self-echo even under rename delay and resumes 
 
   await env.api.files.write(file, "saved by joty\n", { encoding: "UTF-8", eol: "LF" });
   fsp.rename = origRename;
+  assert.ok(delayed, "the rename hook must delay the reply");
   await sleep(250);
   assert.equal(events.length, 0, "own save must not echo back even when rename return lags");
 
