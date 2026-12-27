@@ -407,18 +407,39 @@ function createSqlcmdParser(emit, { separator = SQL_SEPARATOR, maxRows = MAX_TAB
 /** Splits a byte stream into decoded lines. */
 function lineSplitter(encoding, onLine) {
   const decoder = new StringDecoder(encoding);
-  let carry = "";
+  let carry = [];
   return {
     write(chunk) {
-      const text = carry + decoder.write(chunk);
-      const parts = text.split("\n");
-      carry = parts.pop();
-      for (const part of parts) onLine(part.replace(/\r$/, ""));
+      const piece = decoder.write(chunk);
+      let nl = piece.indexOf("\n");
+      if (nl === -1) {
+        if (piece.length > 0) carry.push(piece);
+        return;
+      }
+      if (carry.length > 0) {
+        if (nl > 0) carry.push(piece.slice(0, nl));
+        const first = carry.join("");
+        carry = [];
+        onLine(first.endsWith("\r") ? first.slice(0, -1) : first);
+      } else {
+        const end = nl > 0 && piece.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+        onLine(piece.slice(0, end));
+      }
+      let start = nl + 1;
+      while ((nl = piece.indexOf("\n", start)) !== -1) {
+        const end = nl > start && piece.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+        onLine(piece.slice(start, end));
+        start = nl + 1;
+      }
+      if (start < piece.length) carry.push(piece.slice(start));
     },
     end() {
-      const rest = carry + decoder.end();
-      carry = "";
-      if (rest) onLine(rest.replace(/\r$/, ""));
+      const last = decoder.end();
+      if (last.length > 0) carry.push(last);
+      if (carry.length === 0) return;
+      const rest = carry.length === 1 ? carry[0] : carry.join("");
+      carry = [];
+      onLine(rest.endsWith("\r") ? rest.slice(0, -1) : rest);
     },
   };
 }
@@ -598,7 +619,17 @@ function powershellBootstrap(code) {
  * {type:"table", columns, rows}, {type:"exit", code, ms}, {type:"error", message}.
  * Returns cancel().
  */
-function startRun(req, onEvent, { exes = available(), tmpDir = os.tmpdir() } = {}) {
+function startRun(
+  req,
+  onEvent,
+  {
+    exes = available(),
+    tmpDir = os.tmpdir(),
+    spawnProcess = spawn,
+    killProcessTree = killTree,
+    maxOutputBytes = MAX_OUTPUT_BYTES,
+  } = {},
+) {
   const started = Date.now();
   let child = null;
   let finished = false;
@@ -630,11 +661,15 @@ function startRun(req, onEvent, { exes = available(), tmpDir = os.tmpdir() } = {
     );
     const err = lineSplitter("utf8", (text) => onEvent({ type: "stderr", text }));
     const count = (chunk) => {
+      if (finished) return false;
+      if (bytes > maxOutputBytes) return false;
       bytes += chunk.length;
-      if (bytes > MAX_OUTPUT_BYTES && !cancelled) {
-        cancelled = true;
-        onEvent({ type: "stderr", text: "Stopped: the run printed more than 32 MB." });
-        killTree(proc);
+      if (bytes > maxOutputBytes) {
+        if (!cancelled) {
+          cancelled = true;
+          onEvent({ type: "stderr", text: "Stopped: the run printed more than 32 MB." });
+          killProcessTree(proc);
+        }
         return false;
       }
       return true;
@@ -643,6 +678,7 @@ function startRun(req, onEvent, { exes = available(), tmpDir = os.tmpdir() } = {
     proc.stderr.on("data", (chunk) => count(chunk) && err.write(chunk));
     proc.on("error", (error) => fail(`Could not start: ${error.message}`));
     proc.on("close", (code) => {
+      if (finished) return;
       out.end();
       parser?.end();
       err.end();
@@ -655,7 +691,7 @@ function startRun(req, onEvent, { exes = available(), tmpDir = os.tmpdir() } = {
     cancelled = true;
     if (child) {
       onEvent({ type: "stderr", text: "Stopped." });
-      killTree(child);
+      killProcessTree(child);
     } else {
       fail("Stopped.");
     }
@@ -665,7 +701,7 @@ function startRun(req, onEvent, { exes = available(), tmpDir = os.tmpdir() } = {
     if (!req || typeof req.code !== "string") throw new Error("Nothing to run.");
     if (req.language === "powershell") {
       if (!exes.powershell) throw new Error("PowerShell was not found on this computer.");
-      const proc = spawn(
+      const proc = spawnProcess(
         exes.powershell,
         ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"],
         { windowsHide: true, shell: false, env: childEnv(), stdio: ["pipe", "pipe", "pipe"] },
@@ -694,7 +730,7 @@ function startRun(req, onEvent, { exes = available(), tmpDir = os.tmpdir() } = {
       if (cancelled) return fail("Stopped.");
       // The password stays in SQLCMDPASSWORD (see sqlcmdLaunch), never in argv.
       const launch = sqlcmdLaunch(cfg, { exe: exes.sqlcmd, inputFile, variant, env: childEnv() });
-      const proc = spawn(launch.file, launch.args, {
+      const proc = spawnProcess(launch.file, launch.args, {
         windowsHide: true,
         shell: false,
         windowsVerbatimArguments: launch.verbatim,
@@ -707,7 +743,7 @@ function startRun(req, onEvent, { exes = available(), tmpDir = os.tmpdir() } = {
         if (finished) return;
         cancelled = true;
         onEvent({ type: "stderr", text: "Stopped after 5 minutes." });
-        killTree(proc);
+        killProcessTree(proc);
       }, SQL_TIMEOUT_MS);
     } else {
       throw new Error("Joty runs PowerShell and SQL blocks.");
@@ -733,5 +769,6 @@ module.exports = {
   killTree,
   sweepTempFiles,
   shutdown,
+  MAX_OUTPUT_BYTES,
   STALE_TEMP_MS,
 };
