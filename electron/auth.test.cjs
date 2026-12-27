@@ -224,3 +224,128 @@ test("signOut clears the session and calls the WorkOS logout endpoint best-effor
   assert.ok(urls[0].includes("session_id=sess_1"));
   assert.equal(fs.existsSync(path.join(tmp, "joty-auth.bin")), false);
 });
+
+test("signOut or account switch during refresh response.json() never resurrects or terminates another account", async () => {
+  seedSession();
+  let resolveOkJson;
+  let resolveErrJson;
+  let mode = "ok";
+  mock.method(globalThis, "fetch", async (url) => {
+    if (String(url).includes("logout")) return jsonResponse(200, {});
+    if (mode === "ok") {
+      return { ok: true, status: 200, json: () => new Promise((r) => { resolveOkJson = r; }) };
+    }
+    return { ok: false, status: 400, json: () => new Promise((r) => { resolveErrJson = r; }) };
+  });
+
+  manager = createManager();
+  manager.initialize();
+  const pendingOk = manager.refresh();
+  await Promise.resolve();
+  await Promise.resolve();
+  await manager.signOut();
+  resolveOkJson(tokenResponse({ refresh: "rt-stale" }));
+  assert.equal((await pendingOk).ok, false);
+  assert.equal(manager.session, null);
+  assert.equal(manager.getState().status, "signed-out");
+  assert.equal(fs.existsSync(path.join(tmp, "joty-auth.bin")), false);
+
+  // Switch to user_2 while user_1's 400 invalid_grant response.json() is pending
+  mode = "err";
+  seedSession();
+  manager = createManager();
+  manager.initialize();
+  const pendingErr = manager.refresh();
+  await Promise.resolve();
+  await Promise.resolve();
+  await manager.signOut();
+  const iat = Math.floor(Date.now() / 1000);
+  manager.applyAuthResponse({
+    access_token: jwt({ iat, exp: iat + 300, sid: "sess_2", sub: "user_2" }),
+    refresh_token: "rt-user2",
+    user: { id: "user_2", email: "u2@example.com" },
+  });
+  resolveErrJson({ error: "invalid_grant", error_description: "user_1 expired" });
+  await pendingErr;
+  assert.equal(manager.getState().status, "signed-in");
+  assert.equal(manager.getState().user.id, "user_2");
+  assert.equal(manager.session.refreshToken, "rt-user2");
+});
+
+test("account switch isolates refreshPromise, clears post-signout retry timers, and prevents getAccessToken null crash", async () => {
+  seedSession();
+  let rejectAlice;
+  let calls = 0;
+  mock.method(globalThis, "fetch", async (url) => {
+    if (String(url).includes("logout")) return jsonResponse(200, {});
+    calls++;
+    if (calls === 1) return new Promise((_r, rej) => { rejectAlice = rej; });
+    const iat = Math.floor(Date.now() / 1000);
+    return jsonResponse(200, {
+      access_token: jwt({ iat, exp: iat + 300, sid: "sess_2", sub: "user_2" }),
+      refresh_token: "rt-user2-rot",
+      user: { id: "user_2", email: "u2@example.com" },
+    });
+  });
+
+  manager = createManager();
+  manager.initialize();
+  const aliceP = manager.getAccessToken();
+  await Promise.resolve();
+
+  await manager.signOut();
+  const iat = Math.floor(Date.now() / 1000);
+  manager.applyAuthResponse({
+    access_token: jwt({ iat, exp: iat + 300, sid: "sess_2", sub: "user_2" }),
+    refresh_token: "rt-user2-1",
+    user: { id: "user_2", email: "u2@example.com" },
+  });
+  manager.session.accessTokenExpiresAt = Date.now() - 10_000;
+
+  const bobTok = await manager.getAccessToken();
+  assert.ok(bobTok.token);
+  assert.equal(manager.session.refreshToken, "rt-user2-rot");
+
+  rejectAlice(new TypeError("network down"));
+  assert.deepEqual(await aliceP, { token: null });
+  assert.equal(manager.retryTimer, null);
+});
+
+test("applyAuthResponse clears stale retryTimer and superseded exchangeCode does not resurrect credentials", async () => {
+  seedSession();
+  let calls = 0;
+  let resolveExchange;
+  mock.method(globalThis, "fetch", async () => {
+    calls++;
+    if (calls === 1) return jsonResponse(503, {});
+    return { ok: true, status: 200, json: () => new Promise((r) => { resolveExchange = r; }) };
+  });
+
+  manager = createManager();
+  manager.initialize();
+  await manager.refresh();
+  assert.notEqual(manager.retryTimer, null);
+
+  const iat = Math.floor(Date.now() / 1000);
+  manager.applyAuthResponse({
+    access_token: jwt({ iat, exp: iat + 300, sid: "sess_new", sub: "user_2" }),
+    refresh_token: "rt-fresh",
+    user: { id: "user_2", email: "u2@example.com" },
+  });
+  assert.equal(manager.retryTimer, null);
+  mock.timers.tick(10_000);
+  await Promise.resolve();
+  assert.equal(calls, 1);
+
+  const pending1 = { state: "s1", codeVerifier: "v1", returnTo: "/notes", server: { close() {} }, timeout: null };
+  const pending2 = { state: "s2", codeVerifier: "v2", returnTo: "/notes", server: { close() {} }, timeout: null };
+  manager.pending = pending1;
+  const cb = manager.handleCallback({ url: "/auth/callback?state=s1&code=c1" }, { writeHead() {}, end() {} });
+  await Promise.resolve();
+  await Promise.resolve();
+  manager.pending = pending2;
+  resolveExchange(tokenResponse({ refresh: "rt-stale" }));
+  await cb;
+  assert.equal(manager.session.refreshToken, "rt-fresh");
+  assert.equal(manager.pending, pending2);
+});

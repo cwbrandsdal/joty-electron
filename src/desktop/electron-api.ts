@@ -1,4 +1,7 @@
 import type {
+  CaptureContext,
+  CaptureHandler,
+  CaptureRequest,
   DesktopPrefs,
   FileOpenResult,
   FileWatchEvent,
@@ -43,11 +46,18 @@ export interface DesktopAuthUser {
   profilePictureUrl?: string | null;
 }
 
+export interface DesktopAdmissionState {
+  status: "admitted" | "denied";
+  error: string | null;
+}
+
 export interface DesktopAuthState {
   status: "signed-in" | "signed-out";
   user: DesktopAuthUser | null;
   /** Why the last sign-in failed or the session ended; null when fine. */
   error: string | null;
+  /** Joty admission result reported by the main renderer for this signed-in user. */
+  admission?: DesktopAdmissionState | null;
 }
 
 export interface DesktopAccessToken {
@@ -59,7 +69,8 @@ export interface DesktopAccessToken {
 
 export interface DesktopAuthApi {
   getState: () => Promise<DesktopAuthState>;
-  getAccessToken: () => Promise<DesktopAccessToken>;
+  getAccessToken: (owner: string) => Promise<DesktopAccessToken>;
+  setAdmission: (owner: string, state: DesktopAdmissionState) => Promise<void>;
   signIn: (returnTo?: string) => Promise<void>;
   signOut: () => Promise<void>;
   onState: (callback: (state: DesktopAuthState) => void) => () => void;
@@ -85,8 +96,7 @@ export interface DesktopPrefsState extends DesktopPrefs {
 
 export interface JotyApi {
   version: string;
-  /** Which window this page is in. */
-  window: "main" | "capture";
+  window: "main";
   files: {
     pick: () => Promise<FileOpenResult[]>;
     open: (path: string) => Promise<FileOpenResult>;
@@ -109,7 +119,11 @@ export interface JotyApi {
       callback: (event: RunEvent) => void,
     ) => () => void;
   };
-  sealed: { read: () => Promise<string | null>; write: (payload: string) => Promise<void> };
+  sealed: {
+    hasLegacy: () => Promise<boolean>;
+    read: (owner: string, namespace: string) => Promise<string | null>;
+    write: (payload: string, owner: string, namespace: string) => Promise<void>;
+  };
   /** Main window only. */
   clipboard: {
     writeSecret: (text: string, clearAfterMs: number) => Promise<SecretCopyResult>;
@@ -129,6 +143,8 @@ export interface JotyApi {
     set: (patch: Partial<DesktopPrefs>) => Promise<DesktopPrefsState>;
   };
   capture: {
+    request: (owner: string, action: CaptureRequest) => Promise<CaptureContext | string>;
+    listen: (owner: string, handler: CaptureHandler) => () => void;
     done: () => Promise<void>;
     close: () => Promise<void>;
     show: () => Promise<void>;
@@ -153,8 +169,20 @@ export interface JotyApi {
   closeQuickCapture: () => Promise<void>;
 }
 
+/** The slip only receives the parts of the bridge it uses. */
+type CaptureApi = Pick<
+  JotyApi,
+  "version" | "screenClip" | "ocr" | "openExternal" | "log" | "copyDiagnostics" | "isQuickCapture"
+> & {
+  window: "capture";
+  capture: Pick<JotyApi["capture"], "request" | "done" | "close" | "onShow" | "onHide">;
+  auth: Pick<DesktopAuthApi, "getState" | "getAccessToken" | "onState"> & {
+    peekState: () => DesktopAuthState | null;
+  };
+};
+
 declare global {
   interface Window {
-    joty?: JotyApi;
+    joty?: JotyApi | CaptureApi;
   }
 }

@@ -3,7 +3,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { createSealedStore } = require("./sealed-store.cjs");
+const { createHash } = require("node:crypto");
+const { createSealedStore, createSealedProfiles } = require("./sealed-store.cjs");
 
 function fakeSafeStorage({ available = true } = {}) {
   return {
@@ -44,6 +45,33 @@ test("concurrent writes are serialized; the last one wins", async (t) => {
   const { store } = setup(t);
   await Promise.all(Array.from({ length: 10 }, (_, i) => store.write(`v${i}`)));
   assert.equal(await store.read(), "v9");
+});
+
+test("each account keeps its own sealed payload, backup and writer", async (t) => {
+  const { directory, safeStorage, file } = setup(t);
+  let owner = "first";
+  const profiles = createSealedProfiles({ directory, safeStorage, currentOwner: () => owner });
+  assert.equal(await profiles.hasLegacy(), false);
+  const original = profiles.get("first", "");
+  await original.write("first");
+  safeStorage.available = false;
+  assert.equal(await profiles.hasLegacy(), true, "presence check needs no decryption");
+  safeStorage.available = true;
+  owner = "second";
+  assert.throws(() => profiles.get("first", ""), /account changed/);
+  const namespace = createHash("sha256").update(owner).digest("hex").slice(0, 32);
+  for (const value of [undefined, null, "../a", namespace.toUpperCase(), "a".repeat(32)]) {
+    assert.throws(() => profiles.get(owner, value), /Invalid sealed storage/);
+  }
+  const second = profiles.get(owner, namespace);
+  assert.equal(await second.read(), null);
+  await Promise.all([second.write("v1"), profiles.get(owner, namespace).write("v2")]);
+  assert.equal(await second.read(), "v2");
+  assert.ok(fs.existsSync(path.join(directory, `joty-sealed.${namespace}.bin.bak`)));
+  assert.ok(!fs.existsSync(`${file}.bak`));
+  owner = "first";
+  assert.equal(profiles.get(owner, ""), original);
+  assert.equal(await original.read(), "first");
 });
 
 test("without OS encryption, sealed data is refused, never written in plaintext", async (t) => {

@@ -1,4 +1,5 @@
 import type { Platform, UpdateStatus } from "@/platform/platform";
+import { profileOwner, storageNamespace } from "@/lib/storage-profile";
 import type { AppUpdateState, JotyApi } from "./electron-api";
 import { createWindowChrome } from "./window-chrome";
 
@@ -65,19 +66,22 @@ function createDesktopPlatform(): DesktopPlatform {
     version: bridge.version,
     screenClip: () => bridge.screenClip(),
     ocr: (png) => bridge.ocr(png),
-    desktopPrefs: {
-      get: () => bridge.prefs.get(),
-      set: (patch) => bridge.prefs.set(patch),
-    },
     openExternal: (url) => void bridge.openExternal(url).catch(() => {}),
     copyDiagnostics: async () => {
       await bridge.copyDiagnostics();
     },
   };
-  if (bridge.window === "capture") return shared;
+  if (bridge.window === "capture") {
+    return { ...shared, requestCapture: bridge.capture.request };
+  }
 
   return {
     ...shared,
+    onCaptureRequest: bridge.capture.listen,
+    desktopPrefs: {
+      get: () => bridge.prefs.get(),
+      set: (patch) => bridge.prefs.set(patch),
+    },
     files: {
       pick: () => bridge.files.pick(),
       open: (path) => bridge.files.open(path),
@@ -92,8 +96,8 @@ function createDesktopPlatform(): DesktopPlatform {
       run: (req, onEvent) => bridge.run.start(req, onEvent),
     },
     sealed: {
-      read: () => bridge.sealed.read(),
-      write: (payload) => bridge.sealed.write(payload),
+      read: () => bridge.sealed.read(profileOwner() ?? "", storageNamespace()),
+      write: (payload) => bridge.sealed.write(payload, profileOwner() ?? "", storageNamespace()),
     },
     clipboard: {
       writeSecret: async (text: string, clearAfterMs: number) => {

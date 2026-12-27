@@ -32,6 +32,36 @@ const newId = () =>
   globalThis.crypto?.randomUUID?.() ??
   `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 
+const fileWatches = new Map();
+function onFileWatchEvent(_event, message) {
+  const entry = message && fileWatches.get(message.watchId);
+  if (!entry) return;
+  if (typeof message.seq === "number" && message.seq > entry.lastSeq) {
+    entry.lastSeq = message.seq;
+  }
+  entry.callback(message.event);
+}
+function removeFileWatch(watchId) {
+  const entry = fileWatches.get(watchId);
+  if (!entry) return null;
+  fileWatches.delete(watchId);
+  if (fileWatches.size === 0) {
+    ipcRenderer.removeListener("joty:files-watch-event", onFileWatchEvent);
+  }
+  return entry;
+}
+
+let captureVisible = false;
+let pendingAuthState = null;
+function getAuthState() {
+  if (!pendingAuthState) {
+    const req = invoke("joty:auth-get-state").finally(() => {
+      if (pendingAuthState === req) pendingAuthState = null;
+    });
+    pendingAuthState = req;
+  }
+  return pendingAuthState;
+}
 const api = {
   version: arg("joty-version") ?? "",
   /** "main" or "capture". */
@@ -45,14 +75,16 @@ const api = {
     /** Follow a file; returns an unsubscribe function. */
     watch: (path, callback) => {
       const watchId = newId();
-      const listener = (_event, message) => {
-        if (message?.watchId === watchId) callback(message.event);
-      };
-      ipcRenderer.on("joty:files-watch-event", listener);
-      invoke("joty:files-watch", watchId, path).catch(() => {});
+      if (fileWatches.size === 0) {
+        ipcRenderer.on("joty:files-watch-event", onFileWatchEvent);
+      }
+      fileWatches.set(watchId, { callback, lastSeq: 0 });
+      invoke("joty:files-watch", watchId, path).catch(() => {
+        removeFileWatch(watchId);
+      });
       return () => {
-        ipcRenderer.removeListener("joty:files-watch-event", listener);
-        invoke("joty:files-unwatch", watchId).catch(() => {});
+        const entry = removeFileWatch(watchId);
+        if (entry) invoke("joty:files-unwatch", watchId, entry.lastSeq).catch(() => {});
       };
     },
     recent: () => invoke("joty:files-recent"),
@@ -113,8 +145,9 @@ const api = {
 
   // --- Sealed sheets (OS key store) ---
   sealed: {
-    read: () => invoke("joty:sealed-read"),
-    write: (payload) => invoke("joty:sealed-write", payload),
+    hasLegacy: () => invoke("joty:sealed-has-legacy"),
+    read: (owner, namespace) => invoke("joty:sealed-read", owner, namespace),
+    write: (payload, owner, namespace) => invoke("joty:sealed-write", payload, owner, namespace),
   },
 
   // --- Clipboard for secrets (kept out of clipboard history, cleared later) ---
@@ -148,16 +181,38 @@ const api = {
     /** Show the slip (from the main window). */
     show: () => invoke("joty:capture-show"),
     /** The slip is being shown: reset and focus the input. */
-    onShow: (callback) => subscribe("joty:capture-show", callback),
+    onShow: (callback) => {
+      // A cold launch may deliver the hotkey before the page mounts.
+      if (captureVisible) callback();
+      return subscribe("joty:capture-show", callback);
+    },
     onHide: (callback) => subscribe("joty:capture-hide", callback),
+    request: (owner, action) => invoke("joty:capture-request", owner, action),
+    listen: (owner, handle) => {
+      const off = subscribe("joty:capture-work", async ({ id, request }) => {
+        let result = null;
+        try {
+          result = await handle(request);
+        } catch {
+          // Nothing about a failed request (possibly a note) belongs in IPC errors or logs.
+        }
+        void invoke("joty:capture-reply", id, result).catch(() => {});
+      });
+      void invoke("joty:capture-listen", owner).catch(() => {});
+      return () => {
+        off();
+        void invoke("joty:capture-listen", null).catch(() => {});
+      };
+    },
   },
 
   openExternal: (url) => invoke("joty:open-external", url),
 
   // --- Authentication (owned by the main process; see electron/auth.cjs) ---
   auth: {
-    getState: () => invoke("joty:auth-get-state"),
-    getAccessToken: () => invoke("joty:auth-get-access-token"),
+    getState: getAuthState,
+    getAccessToken: (owner) => invoke("joty:auth-get-access-token", owner),
+    setAdmission: (owner, state) => invoke("joty:auth-set-admission", owner, state),
     signIn: (returnTo) => invoke("joty:auth-sign-in", returnTo),
     signOut: () => invoke("joty:auth-sign-out"),
     onState: (callback) => subscribe("joty:auth-state", callback),
@@ -193,8 +248,54 @@ const api = {
   closeQuickCapture: () => invoke("joty:close-quick-capture"),
 };
 
+function captureBridge() {
+  // Start the state request while the renderer parses its bundle. A pushed
+  // state change always wins over an in-flight getState reply.
+  const { getState, getAccessToken, onState } = api.auth;
+  let state = null;
+  let pushSeq = 0;
+  let initialPending = null;
+  onState((next) => {
+    pushSeq++;
+    state = next;
+    initialPending = null;
+  });
+  const fetchState = () => {
+    const seq = pushSeq;
+    return getState().then((value) => {
+      if (pushSeq === seq) state = value;
+      return state;
+    });
+  };
+  const initial = fetchState().finally(() => {
+    if (initialPending === initial) initialPending = null;
+  });
+  initialPending = initial;
+  void initial.catch(() => {});
+  const sharedGetState = () => initialPending ?? fetchState();
+  const { request, done, close, onShow, onHide } = api.capture;
+  return {
+    window: "capture",
+    version: api.version,
+    auth: { getState: sharedGetState, getAccessToken, onState, peekState: () => state },
+    capture: { request, done, close, onShow, onHide },
+    screenClip: api.screenClip,
+    ocr: api.ocr,
+    openExternal: api.openExternal,
+    log: api.log,
+    copyDiagnostics: api.copyDiagnostics,
+    isQuickCapture: api.isQuickCapture,
+  };
+}
+
 if (TRUSTED_ORIGINS.has(window.location.origin)) {
-  contextBridge.exposeInMainWorld("joty", api);
+  contextBridge.exposeInMainWorld("joty", api.window === "capture" ? captureBridge() : api);
   // Also a DOM event, for pages that listen without the bridge's types.
-  ipcRenderer.on("joty:capture-show", () => window.dispatchEvent(new Event("joty:capture-show")));
+  ipcRenderer.on("joty:capture-show", () => {
+    captureVisible = true;
+    window.dispatchEvent(new Event("joty:capture-show"));
+  });
+  ipcRenderer.on("joty:capture-hide", () => {
+    captureVisible = false;
+  });
 }

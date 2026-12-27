@@ -19,18 +19,80 @@ function validRect(rect, bounds) {
   return width >= 2 && height >= 2 ? { x, y, width, height } : null;
 }
 
-/** Crop a display-sized image by a rectangle in display DIPs. */
-function cropToPng(image, display, rect) {
-  const normalized = nativeImage.createFromBuffer(image.toPNG(), { scaleFactor: 1 });
-  const actual = normalized.getSize();
-  const sx = actual.width / display.bounds.width;
-  const sy = actual.height / display.bounds.height;
+function pixelRect(actualWidth, actualHeight, bounds, rect) {
+  if (
+    actualWidth <= 0 ||
+    actualHeight <= 0 ||
+    !bounds ||
+    bounds.width <= 0 ||
+    bounds.height <= 0 ||
+    !rect
+  ) {
+    return null;
+  }
+  const sx = actualWidth / bounds.width;
+  const sy = actualHeight / bounds.height;
   const left = Math.max(0, Math.floor(rect.x * sx));
   const top = Math.max(0, Math.floor(rect.y * sy));
-  const right = Math.min(actual.width, Math.ceil((rect.x + rect.width) * sx));
-  const bottom = Math.min(actual.height, Math.ceil((rect.y + rect.height) * sy));
-  if (right <= left || bottom <= top) return null;
-  return normalized.crop({ x: left, y: top, width: right - left, height: bottom - top }).toPNG();
+  const right = Math.min(actualWidth, Math.ceil((rect.x + rect.width) * sx));
+  const bottom = Math.min(actualHeight, Math.ceil((rect.y + rect.height) * sy));
+  if (!(right > left && bottom > top)) return null;
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
+/** Crop a display-sized image by a rectangle in display DIPs. */
+function cropToPng(image, display, rect) {
+  if (!image || (typeof image.isEmpty === "function" && image.isEmpty())) return null;
+  const bounds = display?.bounds;
+  if (!bounds || bounds.width <= 0 || bounds.height <= 0 || !rect) return null;
+
+  const scales = typeof image.getScaleFactors === "function" ? image.getScaleFactors() : [];
+  if (scales.length === 1) {
+    const repScale = scales[0];
+    const dipSize = image.getSize();
+    if (repScale === 1) {
+      // Single 1x representation (desktopCapturer's format on all DPIs):
+      // getSize() is already exact pixel dimensions, so crop directly without
+      // a full-screen PNG roundtrip or full-frame bitmap copy.
+      const cropRect = pixelRect(dipSize.width, dipSize.height, bounds, rect);
+      if (!cropRect) return null;
+      return image.crop(cropRect).toPNG();
+    }
+    if (Number.isFinite(repScale) && repScale > 0 && dipSize.width > 0 && dipSize.height > 0) {
+      // Single non-1x HiDPI/Retina representation: slice raw bitmap rows only
+      // when rounded pixel dimensions match the bitmap byte length exactly.
+      // Chromium floors DIP size (dip * scale <= px), so an exact byte-length
+      // match guarantees exact stride; odd fractional-scale sizes that round
+      // short fall through to the PNG normalization fallback below.
+      const actualW = Math.round(dipSize.width * repScale);
+      const actualH = Math.round(dipSize.height * repScale);
+      const bitmap = image.toBitmap({ scaleFactor: repScale });
+      if (actualW > 0 && actualH > 0 && bitmap && bitmap.length === actualW * actualH * 4) {
+        const cropRect = pixelRect(actualW, actualH, bounds, rect);
+        if (!cropRect) return null;
+        const rowBytes = cropRect.width * 4;
+        const srcStride = actualW * 4;
+        const cropped = Buffer.allocUnsafe(rowBytes * cropRect.height);
+        for (let y = 0; y < cropRect.height; y++) {
+          const srcStart = (cropRect.y + y) * srcStride + cropRect.x * 4;
+          bitmap.copy(cropped, y * rowBytes, srcStart, srcStart + rowBytes);
+        }
+        return nativeImage
+          .createFromBitmap(cropped, {
+            width: cropRect.width,
+            height: cropRect.height,
+            scaleFactor: 1,
+          })
+          .toPNG();
+      }
+    }
+  }
+
+  const normalized = nativeImage.createFromBuffer(image.toPNG(), { scaleFactor: 1 });
+  const actual = normalized.getSize();
+  const cropRect = pixelRect(actual.width, actual.height, bounds, rect);
+  if (!cropRect) return null;
+  return normalized.crop(cropRect).toPNG();
 }
 
 async function grabDisplay(display) {
@@ -131,7 +193,9 @@ async function screenClip({ windows, focusAfter, log }) {
   if (active) throw new Error("A screen clip is already in progress.");
   active = (async () => {
     const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
-    const hidden = windows.filter((w) => w && !w.isDestroyed() && w.isVisible());
+    const hidden = windows.filter(
+      (w) => w && !w.isDestroyed() && w.isVisible() && !w.isMinimized(),
+    );
     hidden.forEach((w) => w.hide());
     try {
       // Give the compositor time to take Joty's windows off the screen.
@@ -147,7 +211,7 @@ async function screenClip({ windows, focusAfter, log }) {
         if (w === focusAfter) w.show();
         else w.showInactive();
       }
-      if (focusAfter && !focusAfter.isDestroyed()) focusAfter.focus();
+      if (hidden.includes(focusAfter) && !focusAfter.isDestroyed()) focusAfter.focus();
     }
   })();
   try {
@@ -157,4 +221,4 @@ async function screenClip({ windows, focusAfter, log }) {
   }
 }
 
-module.exports = { screenClip, validRect };
+module.exports = { screenClip, validRect, cropToPng, pixelRect };

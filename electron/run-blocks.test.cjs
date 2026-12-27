@@ -1,13 +1,17 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { StringDecoder } = require("node:string_decoder");
 const {
+  MAX_OUTPUT_BYTES,
   SQL_SEPARATOR,
   STALE_TEMP_MS,
   createSqlcmdParser,
   findPowerShell,
+  lineSplitter,
   parseConnectionString,
   powershellBootstrap,
   shutdown,
@@ -427,4 +431,325 @@ test("the startup sweep removes leftovers only", async (t) => {
     [files.livePid, files.legacyNew, files.unrelated, files.otherApp].sort(),
   );
   assert.equal(await sweepTempFiles({ tmpDir: path.join(dir, "missing") }), 0);
+});
+
+// ---------- lineSplitter & output limits / error / end semantics ----------
+
+/** Reference implementation matching the original decoder + split("\n") + strip trailing \r. */
+function referenceSplit(chunks, encoding = "utf8") {
+  const decoder = new StringDecoder(encoding);
+  let carry = "";
+  const lines = [];
+  for (const chunk of chunks) {
+    const text = carry + decoder.write(chunk);
+    const parts = text.split("\n");
+    carry = parts.pop();
+    for (const part of parts) lines.push(part.replace(/\r$/, ""));
+  }
+  const rest = carry + decoder.end();
+  if (rest) lines.push(rest.replace(/\r$/, ""));
+  return lines;
+}
+
+function runSplitter(chunks, encoding = "utf8") {
+  const lines = [];
+  const splitter = lineSplitter(encoding, (line) => lines.push(line));
+  for (const chunk of chunks) splitter.write(chunk);
+  splitter.end();
+  return lines;
+}
+
+test("lineSplitter: LF, CRLF, split CRLF, empty lines, bare CR and double CR", () => {
+  const cases = [
+    ["empty stream", []],
+    ["only empty buffers", [Buffer.alloc(0), Buffer.alloc(0)]],
+    ["single LF", [Buffer.from("\n")]],
+    ["single CRLF", [Buffer.from("\r\n")]],
+    ["split CRLF across chunks", [Buffer.from("\r"), Buffer.from("\n")]],
+    [
+      "split CRLF with empty buffer between",
+      [Buffer.from("abc\r"), Buffer.alloc(0), Buffer.from("\ndef")],
+    ],
+    ["consecutive empty LF/CRLF lines", [Buffer.from("\n\r\n\n\r\n")]],
+    ["double CR before LF strips only one CR", [Buffer.from("a\r\r\nb\r\r"), Buffer.from("\n")]],
+    ["embedded CR preserved", [Buffer.from("a\rb\nc\rd")]],
+    ["bare CR at EOF emits empty line", [Buffer.from("\r")]],
+    ["text ending with bare CR at EOF", [Buffer.from("hello\r")]],
+    ["LF followed by CR then text", [Buffer.from("a\n\rb"), Buffer.from("\n")]],
+    ["multiple lines then trailing partial", [Buffer.from("one\r\ntwo\nthree")]],
+    ["trailing newline leaves no extra line", [Buffer.from("one\r\ntwo\n")]],
+  ];
+  for (const [label, chunks] of cases) {
+    assert.deepEqual(runSplitter(chunks), referenceSplit(chunks), label);
+  }
+});
+
+test("lineSplitter: multi-byte UTF-8, invalid/truncated UTF-8 at EOF and UTF-16LE", () => {
+  const sample = Buffer.from("Blåbær 👋 € 日本語\r\nsecond æøå\n🚀tail", "utf8");
+  for (const size of [1, 2, 3, 4, 5, 7]) {
+    const chunks = [];
+    for (let i = 0; i < sample.length; i += size) chunks.push(sample.subarray(i, i + size));
+    assert.deepEqual(
+      runSplitter(chunks, "utf8"),
+      referenceSplit(chunks, "utf8"),
+      `utf8 step=${size}`,
+    );
+  }
+
+  // Truncated multi-byte sequences at EOF must flush U+FFFD identically to StringDecoder.
+  const truncatedCases = [
+    [Buffer.from([0xc3])],
+    [Buffer.from("hi"), Buffer.from([0xe2, 0x82])],
+    [Buffer.from("hi\r"), Buffer.from([0xf0, 0x9f, 0x91])],
+    [Buffer.from("line1\n"), Buffer.from([0xf0, 0x9f])],
+  ];
+  for (const chunks of truncatedCases) {
+    assert.deepEqual(runSplitter(chunks, "utf8"), referenceSplit(chunks, "utf8"));
+  }
+
+  // Non-UTF-8 encoding (UTF-16LE) split at 1-byte boundaries, including surrogate pairs.
+  const u16 = Buffer.from("Hei 👋\r\nnext\nend", "utf16le");
+  const u16Chunks = [];
+  for (let i = 0; i < u16.length; i += 1) u16Chunks.push(u16.subarray(i, i + 1));
+  assert.deepEqual(runSplitter(u16Chunks, "utf16le"), referenceSplit(u16Chunks, "utf16le"));
+});
+
+test("lineSplitter: differential check across randomized chunk boundaries", () => {
+  let seed = 0x12345678;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed;
+  };
+  const tokens = [
+    Buffer.from("a"),
+    Buffer.from("hello"),
+    Buffer.from("\n"),
+    Buffer.from("\r"),
+    Buffer.from("\r\n"),
+    Buffer.from("\r\r\n"),
+    Buffer.from("æ"),
+    Buffer.from("€"),
+    Buffer.from("👋"),
+    Buffer.from([0xc3]), // stray invalid UTF-8 lead byte
+    Buffer.from([0x80]), // stray continuation byte
+  ];
+  for (let trial = 0; trial < 150; trial++) {
+    const parts = [];
+    const count = 1 + (rand() % 24);
+    for (let i = 0; i < count; i++) parts.push(tokens[rand() % tokens.length]);
+    const full = Buffer.concat(parts);
+    const chunks = [];
+    let pos = 0;
+    while (pos < full.length) {
+      if (rand() % 7 === 0) chunks.push(Buffer.alloc(0));
+      const step = 1 + (rand() % 9);
+      chunks.push(full.subarray(pos, pos + step));
+      pos += step;
+    }
+    assert.deepEqual(runSplitter(chunks, "utf8"), referenceSplit(chunks, "utf8"), `trial ${trial}`);
+  }
+});
+
+test("lineSplitter: end() is idempotent and errors do not re-emit carried text", () => {
+  const seen = [];
+  const splitter = lineSplitter("utf8", (line) => seen.push(line));
+  splitter.write(Buffer.from("tail"));
+  splitter.end();
+  splitter.end();
+  assert.deepEqual(seen, ["tail"]);
+
+  // Throwing during write() must not leave already-emitted carry buffered for end().
+  const afterWriteThrow = [];
+  const s1 = lineSplitter("utf8", (line) => {
+    afterWriteThrow.push(line);
+    if (line === "prefix-end") throw new Error("boom");
+  });
+  s1.write(Buffer.from("prefix-"));
+  assert.throws(() => s1.write(Buffer.from("end\n")), /boom/);
+  s1.end();
+  assert.deepEqual(afterWriteThrow, ["prefix-end"]);
+
+  // Throwing during end() clears carry before invoking callback.
+  const afterEndThrow = [];
+  const s2 = lineSplitter("utf8", (line) => {
+    afterEndThrow.push(line);
+    throw new Error("boom-end");
+  });
+  s2.write(Buffer.from("final"));
+  assert.throws(() => s2.end(), /boom-end/);
+  s2.end();
+  assert.deepEqual(afterEndThrow, ["final"]);
+});
+
+test("lineSplitter: handles multi-megabyte single lines in linear time without corruption", () => {
+  const chunk = Buffer.alloc(1024, "x");
+  const chunkCount = 4096; // 4 MB across 4,096 chunks without newlines
+  const lines = [];
+  const splitter = lineSplitter("utf8", (line) => lines.push(line));
+  for (let i = 0; i < chunkCount; i++) splitter.write(chunk);
+  splitter.write(Buffer.from("\r\nsecond\n"));
+  for (let i = 0; i < 512; i++) splitter.write(chunk);
+  splitter.end();
+
+  assert.equal(lines.length, 3);
+  assert.equal(lines[0].length, chunkCount * 1024);
+  assert.equal(lines[1], "second");
+  assert.equal(lines[2].length, 512 * 1024);
+});
+
+function createFakeProc() {
+  const proc = new EventEmitter();
+  proc.stdout = new EventEmitter();
+  proc.stderr = new EventEmitter();
+  proc.stdin = new EventEmitter();
+  proc.stdin.end = () => {};
+  proc.pid = 99999;
+  proc.exitCode = null;
+  return proc;
+}
+
+test("startRun enforces maxOutputBytes exactly, drops later chunks, and preserves end/error semantics", async () => {
+  // 1. Exact boundary (bytes === maxOutputBytes) succeeds and flushes carried lines on close.
+  {
+    const proc = createFakeProc();
+    let kills = 0;
+    const events = [];
+    const done = new Promise((resolve) => {
+      startRun(
+        { language: "powershell", code: "mock" },
+        (e) => {
+          events.push(e);
+          if (e.type === "exit") resolve();
+        },
+        {
+          exes: { powershell: "mock-pwsh", sqlcmd: null },
+          spawnProcess: () => proc,
+          killProcessTree: () => kills++,
+          maxOutputBytes: 16,
+        },
+      );
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    proc.stdout.emit("data", Buffer.from("12345678")); // 8 bytes
+    proc.stdout.emit("data", Buffer.from("90\r\nend!")); // +8 = 16 bytes (exact limit)
+    proc.emit("close", 0);
+    await done;
+    assert.equal(kills, 0);
+    assert.deepEqual(
+      events.filter((e) => e.type !== "exit"),
+      [
+        { type: "stdout", text: "1234567890" },
+        { type: "stdout", text: "end!" },
+      ],
+    );
+    assert.equal(events.at(-1).code, 0);
+  }
+
+  // 2. Exceeding maxOutputBytes stops once, kills once, drops crossing AND subsequent chunks.
+  {
+    const proc = createFakeProc();
+    let kills = 0;
+    const events = [];
+    const done = new Promise((resolve) => {
+      startRun(
+        { language: "powershell", code: "mock" },
+        (e) => {
+          events.push(e);
+          if (e.type === "exit") resolve();
+        },
+        {
+          exes: { powershell: "mock-pwsh", sqlcmd: null },
+          spawnProcess: () => proc,
+          killProcessTree: () => kills++,
+          maxOutputBytes: 10,
+        },
+      );
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    proc.stdout.emit("data", Buffer.from("keep")); // 4 bytes
+    proc.stdout.emit("data", Buffer.from("1234567")); // +7 = 11 > 10 -> stopped & dropped
+    proc.stdout.emit("data", Buffer.from("MUST-NOT-APPEAR\n")); // subsequent chunk also dropped
+    proc.stderr.emit("data", Buffer.from("ERR-MUST-NOT-APPEAR\n")); // stderr also dropped
+    proc.emit("close", 1);
+    await done;
+    assert.equal(kills, 1);
+    assert.deepEqual(
+      events.filter((e) => e.type !== "exit"),
+      [
+        { type: "stderr", text: "Stopped: the run printed more than 32 MB." },
+        { type: "stdout", text: "keep" },
+      ],
+    );
+    assert.equal(events.at(-1).code, 1);
+  }
+
+  // 3. Process error suppresses any late data or close events after exit.
+  {
+    const proc = createFakeProc();
+    const events = [];
+    const done = new Promise((resolve) => {
+      startRun(
+        { language: "powershell", code: "mock" },
+        (e) => {
+          events.push(e);
+          if (e.type === "exit") resolve();
+        },
+        {
+          exes: { powershell: "mock-pwsh", sqlcmd: null },
+          spawnProcess: () => proc,
+          killProcessTree: () => {},
+          maxOutputBytes: MAX_OUTPUT_BYTES,
+        },
+      );
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    proc.stdout.emit("data", Buffer.from("partial"));
+    proc.emit("error", new Error("EACCES"));
+    proc.stdout.emit("data", Buffer.from("late\n"));
+    proc.emit("close", 1);
+    await done;
+    assert.equal(events.length, 2);
+    assert.equal(events[0].type, "error");
+    assert.match(events[0].message, /EACCES/);
+    assert.equal(events[1].type, "exit");
+    assert.equal(events[1].code, -1);
+  }
+
+  // 4. Cancel before limit followed by >maxOutputBytes drops excess without duplicate stop/kill.
+  {
+    const proc = createFakeProc();
+    let kills = 0;
+    const events = [];
+    let cancel;
+    const done = new Promise((resolve) => {
+      cancel = startRun(
+        { language: "powershell", code: "mock" },
+        (e) => {
+          events.push(e);
+          if (e.type === "exit") resolve();
+        },
+        {
+          exes: { powershell: "mock-pwsh", sqlcmd: null },
+          spawnProcess: () => proc,
+          killProcessTree: () => kills++,
+          maxOutputBytes: 10,
+        },
+      );
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    proc.stdout.emit("data", Buffer.from("ok\n")); // 3 bytes
+    cancel();
+    proc.stdout.emit("data", Buffer.from("0123456789\n")); // +11 = 14 > 10 -> dropped silently
+    proc.emit("close", 1);
+    await done;
+    assert.equal(kills, 1);
+    assert.deepEqual(
+      events.filter((e) => e.type !== "exit"),
+      [
+        { type: "stdout", text: "ok" },
+        { type: "stderr", text: "Stopped." },
+      ],
+    );
+    assert.equal(events.at(-1).code, 1);
+  }
 });

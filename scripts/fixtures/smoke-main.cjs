@@ -29,20 +29,45 @@ const { version } = require(path.join(root, "package.json"));
 app.getVersion = () => version;
 app.setAsDefaultProtocolClient = () => false;
 app.setLoginItemSettings = () => {};
+app.addRecentDocument = () => {};
+// The test renderer starts before Playwright installs its mock API routes.
+app.commandLine.appendSwitch("disable-background-networking");
+app.commandLine.appendSwitch("host-resolver-rules", "MAP * ~NOTFOUND");
+// Run the shortcut lifecycle without claiming global keys on a shared PC.
+if (process.env.JOTY_SMOKE_HOTKEYS === "mock") {
+  const { globalShortcut } = require("electron");
+  const keys = new Set();
+  globalShortcut.register = (key) => {
+    if (key === "Ctrl+Nope") throw new Error("Invalid accelerator");
+    if (keys.has(key)) return false;
+    keys.add(key);
+    return true;
+  };
+  globalShortcut.isRegistered = (key) => keys.has(key);
+  globalShortcut.unregister = (key) => keys.delete(key);
+  globalShortcut.unregisterAll = () => keys.clear();
+}
 const signedIn = process.env.JOTY_SMOKE_SIGNED_IN === "1";
 require(path.join(root, "electron/auth.cjs")).AuthManager = class {
+  owner = signedIn ? "smoke-user" : null;
+  constructor({ onStateChange }) {
+    app.on("smoke:set-account", (owner) => {
+      this.owner = owner;
+      onStateChange(this.getState());
+    });
+  }
   initialize() {}
   onResume() {}
   cancelPendingSignIn() {}
   getState() {
     return {
-      status: signedIn ? "signed-in" : "signed-out",
-      user: signedIn ? { id: "smoke-user", email: "smoke@example.com" } : null,
+      status: this.owner ? "signed-in" : "signed-out",
+      user: this.owner ? { id: this.owner, email: "smoke@example.com" } : null,
       error: null,
     };
   }
   async getAccessToken() {
-    return { token: signedIn ? "smoke-token" : null };
+    return { token: this.owner ? "smoke-token" : null };
   }
 };
 // JOTY_SMOKE_CLIPBOARD=mock: main-process clipboard calls go to memory, never

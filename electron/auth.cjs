@@ -47,6 +47,18 @@ function normalizeReturnTo(value) {
   return pathOnly === "/notes" || pathOnly.startsWith("/notes/") ? value : "/notes";
 }
 
+function sameUser(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.id === b.id &&
+    a.email === b.email &&
+    a.firstName === b.firstName &&
+    a.lastName === b.lastName &&
+    a.profilePictureUrl === b.profilePictureUrl
+  );
+}
+
 function mapUser(user) {
   if (!user) return null;
   return {
@@ -138,12 +150,15 @@ class AuthManager {
    * intact but no valid token is available right now (offline / WorkOS down).
    */
   async getAccessToken() {
-    if (!this.session) return { token: null };
-    if (!this.accessTokenExpiresSoon()) return { token: this.session.accessToken };
+    const session = this.session;
+    if (!session) return { token: null };
+    if (!this.accessTokenExpiresSoon()) return { token: session.accessToken };
 
+    const userId = session.user?.id ?? null;
     const result = await this.refresh();
+    if (!this.session || (this.session.user?.id ?? null) !== userId) return { token: null };
     if (result.ok) return { token: this.session.accessToken };
-    if (result.terminal || !this.session) return { token: null };
+    if (result.terminal) return { token: null };
     // Transient failure: hand out the stale token if it's still technically
     // valid (the API allows some clock skew); otherwise say so.
     if (this.session.accessTokenExpiresAt > Date.now()) return { token: this.session.accessToken };
@@ -152,9 +167,10 @@ class AuthManager {
 
   refresh() {
     if (!this.refreshPromise) {
-      this.refreshPromise = this.doRefresh().finally(() => {
-        this.refreshPromise = null;
+      const promise = this.doRefresh().finally(() => {
+        if (this.refreshPromise === promise) this.refreshPromise = null;
       });
+      this.refreshPromise = promise;
     }
     return this.refreshPromise;
   }
@@ -178,6 +194,7 @@ class AuthManager {
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch (error) {
+      if (this.session !== session) return { ok: false, terminal: true };
       return this.transientFailure(`network (${error?.name ?? "error"})`);
     }
 
@@ -189,8 +206,10 @@ class AuthManager {
       try {
         data = await response.json();
       } catch (error) {
+        if (this.session !== session) return { ok: false, terminal: true };
         return this.transientFailure(`malformed response (${error?.message ?? "json"})`);
       }
+      if (this.session !== session) return { ok: false, terminal: true };
       this.applyAuthResponse(data);
       return { ok: true };
     }
@@ -201,6 +220,7 @@ class AuthManager {
     } catch {
       // Non-JSON error body: treated as transient below.
     }
+    if (this.session !== session) return { ok: false, terminal: true };
     const code = body?.error;
     if (response.status === 400 && code === "invalid_grant") {
       this.logger.warn("[auth] refresh rejected (invalid_grant); session ended");
@@ -241,6 +261,8 @@ class AuthManager {
       sessionId: claims.sid ?? this.session?.sessionId ?? null,
     };
     this.retryIndex = 0;
+    this.clearRetry();
+    this.refreshPromise = null;
     this.saveSession();
     this.setState({ status: "signed-in", user: mapUser(this.session.user), error: null });
     this.scheduleProactiveRefresh();
@@ -269,6 +291,7 @@ class AuthManager {
 
   terminate(message) {
     this.session = null;
+    this.refreshPromise = null;
     this.clearRetry();
     if (this.proactiveTimer) {
       clearTimeout(this.proactiveTimer);
@@ -397,12 +420,16 @@ class AuthManager {
 
     let outcome;
     try {
-      outcome = await this.exchangeCode(code, pending.codeVerifier);
+      outcome = await this.exchangeCode(code, pending.codeVerifier, pending);
     } catch (error) {
       outcome = {
         ok: false,
         message: `Couldn't reach the sign-in service (${error?.name ?? "error"}).`,
       };
+    }
+    if (this.pending !== pending) {
+      respond("Sign-in cancelled", "Please return to Joty and try again.");
+      return;
     }
     this.cancelPendingSignIn();
 
@@ -416,7 +443,7 @@ class AuthManager {
     }
   }
 
-  async exchangeCode(code, codeVerifier) {
+  async exchangeCode(code, codeVerifier, pending) {
     const response = await fetch(`${WORKOS_API}/user_management/authenticate`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -433,6 +460,9 @@ class AuthManager {
       body = await response.json();
     } catch {
       // handled below
+    }
+    if (pending && this.pending !== pending) {
+      return { ok: false, message: "Sign-in was superseded." };
     }
     if (!response.ok || !body?.access_token) {
       return {
@@ -514,7 +544,15 @@ class AuthManager {
   }
 
   setState(patch) {
-    this.state = { ...this.state, ...patch };
+    const next = { ...this.state, ...patch };
+    if (
+      next.status === this.state.status &&
+      next.error === this.state.error &&
+      sameUser(next.user, this.state.user)
+    ) {
+      return;
+    }
+    this.state = next;
     this.onStateChange(this.state);
   }
 }

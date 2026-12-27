@@ -4,9 +4,8 @@ Joty is a desktop notes app for fast, keyboard-first note capture and organizati
 
 ## Account Access
 
-Joty uses the shared MTN Auth single sign-on (powered by WorkOS AuthKit). Create an account at
-[MTN Auth](https://mtnauth.com) before opening the app, then sign in with that same account from
-the Joty welcome screen.
+Joty uses the shared MTN Auth single sign-on (powered by WorkOS AuthKit). Sign in from the
+welcome screen with the [MTN Auth](https://mtnauth.com) account invited to your Joty workspace.
 
 ## Install
 
@@ -73,8 +72,24 @@ Sign-in is owned by the Electron main process (`electron/auth.cjs`), not the ren
 
 Notes are local-first (see joty-web `docs/architecture.md`): edits, pins, archiving, deletes,
 tags and folder moves are saved locally and synced in the background, a complete copy of your
-notes is kept for offline search and quick-open, the last-known notes render before the network
-answers, and quick capture works offline.
+notes is kept for offline search and quick-open, and the last-known notes render after admission
+while sync runs in the background. Quick capture works offline for a previously admitted profile.
+
+## Startup and Offline Use
+
+The desktop shell and the sibling web renderer must be built from compatible
+revisions. On the main window, `DesktopAuthProvider` verifies Joty workspace
+admission (`/api/me` with `X-Joty-Admission: 1`, or a previously verified
+offline marker for that account when the network or token service is
+unreachable) before claiming local storage, starting sync diagnostics, loading
+the notes route, or reporting admission to the main process. Unadmitted
+accounts never claim storage ownership or open the workspace, while explicit
+`403`/`503` refusals preserve existing local data. The main window owns the
+library, unsynced edits and outgoing writes. Switching accounts or signing out
+stops requests for the old profile, clears main-process admission and the
+capture relay, and reloads the main window after saving local edits. The
+original account keeps its existing storage names. Other accounts get separate
+stores. Unidentified local data stays unclaimed.
 
 ## Defaults & Diagnostics
 
@@ -132,9 +147,12 @@ straight away, unknown ones are sniffed for binary content); other drops go to t
 - **Writes** are atomic: a temp file in the same folder, fsync, rename over the original (retried
   while antivirus or indexers hold the file). On failure the original is untouched.
 - **Large files**: over 50 MB only the last ~5 MB is loaded, read-only, starting at a line.
-- **Following**: `files.watch()` sends appended text as `append`, truncation, rotation and
-  rewrites as `replace`, and deletion as `removed`. The parent folder is watched and a 1 s stat
-  poll catches what Windows' watcher misses. Joty's own writes do not echo back.
+- **Following** sends `append` for new text, `replace` on truncation, rotation or rewrite,
+  and `removed` on deletion. Open files in a folder share one native watcher. A fallback
+  file check runs every second, slowing to every five seconds when the watcher is healthy
+  and quiet. Hiding or minimizing the window pauses checks. Restoring the window or reopening
+  a sheet reconciles immediately. Joty retains incomplete characters across appends and
+  preserves unsaved edits when the file changes on disk.
 - `files.recent()` keeps the last 20 opened or written paths (`joty-recent.json`).
 
 The installer registers Joty under **Open with** for `.txt .log .md .markdown .json .jsonc .csv
@@ -241,16 +259,28 @@ The desktop side of phase 1 ("stop the leaks") of the secrets design (joty-work
 
 ## Sealed Sheets, Capture and Screen Clips
 
-- **Sealed sheets** (`platform.sealed`) are one payload encrypted with `safeStorage` (DPAPI) in
-  `joty-sealed.bin` under userData, written atomically with the previous file kept as
-  `.bak`. Without OS encryption, reads and writes fail; there is no plaintext fallback.
-- **Capture slip**: a hidden, transparent, always-on-top window is created at startup with the
-  renderer at `?capture=1`. The hotkey places it (760 × 360) at the top of the display under
-  the cursor, focuses it and sends `joty:capture-show`; it hides on blur, Esc and after a jot
-  (`window.joty.capture.done()`), and is reused, never reloaded.
+- **Sealed sheets** use one encrypted `safeStorage` (DPAPI) payload per profile under
+  `userData`. The original `joty-sealed.bin` and additional `joty-sealed.<namespace>.bin`
+  files are written atomically, with the previous copy kept as `.bak`. Reads and writes
+  require OS encryption.
+- **Capture slip** uses a separate `capture.html` entry point. It warms when the signed-in
+  page loads, admission succeeds, or the main window registers its capture listener.
+  Pressing the hotkey or opening `joty://capture` earlier opens it on demand. The main
+  process attaches the main window's admission result to auth state updates so the slip
+  stays gated (showing `Opening Joty…` while pending, or the refusal message when denied)
+  with zero network or IndexedDB activity of its own; capture relay requests, capture-side
+  screen clip/OCR, sealed storage reads/writes, and workspace deep links (`joty://note/<id>`,
+  `joty://new`) all fail closed in the main process until the signed-in account is admitted.
+  The reusable 760 × 360 window appears at the top of the display under the cursor and
+  hides on blur, Esc or a successful jot. Chromium can throttle it while hidden. Once
+  admitted, you can type while the library opens. The slip holds a draft for the current
+  account and asks the main window for destinations and saves. Closing the slip during a
+  save keeps the pending operation alive. The relay never replays a write after the main
+  window reloads.
 - **Screen clip** (`platform.screenClip()`): Joty's windows hide, the display under the cursor is
   captured, and a full-screen overlay lets you drag a region (Esc or right-click cancels). The
-  crop comes back as PNG with OCR text.
+  crop comes back as PNG with OCR text. An empty string records a completed OCR attempt
+  so an image containing no text does not trigger a second scan.
 - **OCR** (`platform.ocr()`): Windows' built-in engine through `electron/ocr-win.ps1` in Windows
   PowerShell 5.1 (shipped as a resource). Returns an empty string when no OCR language is
   installed or policy blocks it.
@@ -262,8 +292,9 @@ The desktop side of phase 1 ("stop the leaks") of the secrets design (joty-work
 - **Deep links** — `joty://note/<id>`, `joty://new` and `joty://capture`.
 - **Window state** — size, position and maximized state are remembered; positions on a monitor
   that is gone are dropped.
-- **Updates** — electron-updater, exposed as `platform.updates` (`progress` is 0–100). Install
-  downloads first when automatic downloads are off.
+- **Updates** load electron-updater on the first manual or scheduled check in a packaged
+  build. The first scheduled check runs three seconds after window setup, then every six hours.
+  `platform.updates` reports progress from 0 to 100.
 - **Spellcheck** — right-click a misspelling for suggestions and add-to-dictionary.
 - **Print / export to PDF** — `window.joty.printNoteToPdf()`.
 
@@ -272,8 +303,9 @@ Native preferences are stored in `joty-settings.json` / `joty-window.json` under
 
 `src/desktop/platform.ts` builds the `Platform` object the web app consumes from the
 `window.joty` bridge (`electron/preload.cjs`, typed in `src/desktop/electron-api.ts`). The main
-window gets every capability; the capture window only version, screen clip, OCR, preferences,
-links and diagnostics. The bridge is exposed only to Joty's own origins, and the main process
+window gets every capability. The capture window gets the version, session state and token
+provider, capture relay, screen clip, OCR, links and diagnostics. It has no file, run, sealed
+storage, preference or clipboard bridge. The bridge is exposed only to Joty's own origins, and the main process
 checks every request's sender (window and top-level frame) and arguments again.
 
 The shared UI consumes the shell-neutral `JotyAuthProvider` contract. Electron's
@@ -294,8 +326,11 @@ with the shared API client.
   `Server=(localdb)\MSSQLLocalDB;Trusted_Connection=Yes`), and `JOTY_SMOKE_CLIP=1` to
   include an automated screen clip. `JOTY_SMOKE_CLIPBOARD=mock` leaves the system clipboard
   alone: the main process gets an in-memory clipboard (Copy diagnostics is still checked) and the
-  secret-clipboard check, which needs the real one, is skipped. Remove `ELECTRON_RUN_AS_NODE`
-  from the environment first.
+  secret-clipboard check, which needs the real one, is skipped. Set `JOTY_SMOKE_HOTKEYS=mock`
+  to test shortcut registration without claiming system shortcuts. Remove `ELECTRON_RUN_AS_NODE`
+  from the environment first. On a clean install the smoke test uses Electron's
+  package to resolve the executable. The first run needs a cached or downloadable
+  Electron binary for the locked version.
 
 ## WorkOS Redirect URIs
 
@@ -318,6 +353,12 @@ npm run dist:win
 The packaged Windows build is written to `release/`.
 
 ## Releases & CI
+
+For a change spanning both repositories, push matching `paired/<name>` branches to
+joty-web and joty-electron, in that order. CI for an in-repository desktop PR with
+this prefix checks out the matching renderer branch. Keep that branch available for
+the desktop checks. Merge the renderer first. Other PRs, builds on `main`, and
+releases continue to use the default renderer branch.
 
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, which checks out **both** repos,
 builds, and publishes the installer to GitHub Releases. Cross-repo access uses the

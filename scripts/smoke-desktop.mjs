@@ -6,11 +6,14 @@
 // JOTY_SMOKE_CLIP=1 to include an (automated) screen clip of this screen.
 // JOTY_SMOKE_CLIPBOARD=mock keeps the system clipboard untouched: the main
 // process gets an in-memory clipboard and the secret-clipboard check is skipped.
+// JOTY_SMOKE_HOTKEYS=mock simulates registration without claiming global shortcuts.
 /* global window, document, getComputedStyle */
 import { _electron } from "../../joty-web/node_modules/@playwright/test/index.mjs";
 import { MockApi } from "../../joty-web/e2e/mock-api.ts";
+import electronExe from "electron";
 import { spawn } from "node:child_process";
-import { mkdtemp, writeFile, readFile, appendFile, rm, readdir } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, writeFile, readFile, appendFile, rm, readdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,7 +22,6 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("..", import.meta.url));
 /** The app reports the version in package.json (a release bumps it). */
 const version = JSON.parse(await readFile(path.join(root, "package.json"), "utf8")).version;
-const electronExe = path.join(root, "node_modules/electron/dist/electron.exe");
 const fixture = path.join(root, "scripts/fixtures/smoke-main.cjs");
 const shots = process.env.JOTY_SMOKE_SHOTS ?? null;
 const mockClipboard = process.env.JOTY_SMOKE_CLIPBOARD === "mock";
@@ -135,14 +137,18 @@ await writeFile(
 );
 await writeFile(secondFile, '{"second": true}\n');
 
-async function launch({ signedIn, args = [] }) {
+async function launch({
+  signedIn,
+  args = [],
+  directory = signedIn ? `${profile}-signed-in` : profile,
+}) {
   const app = await _electron.launch({
     executablePath: electronExe,
     args: [fixture, ...args],
     env: {
       ...env,
       JOTY_SMOKE_SIGNED_IN: signedIn ? "1" : "0",
-      JOTY_SMOKE_PROFILE: signedIn ? `${profile}-signed-in` : profile,
+      JOTY_SMOKE_PROFILE: directory,
     },
   });
   const errors = [];
@@ -161,6 +167,36 @@ async function launch({ signedIn, args = [] }) {
   await main.waitForLoadState("domcontentloaded");
   return { app, main, errors };
 }
+
+await check("login in tray stays hidden and restores maximized once", async () => {
+  const directory = `${profile}-login`;
+  await mkdir(directory);
+  const stateFile = path.join(directory, "joty-window.json");
+  await writeFile(stateFile, JSON.stringify({ width: 850, height: 650, maximized: true }));
+  await writeFile(
+    path.join(directory, "joty-settings.json"),
+    JSON.stringify({ minimizeToTray: true, launchAtLogin: false, autoDownloadUpdates: false }),
+  );
+  const { app, main } = await launch({ signedIn: false, args: ["--launched-at-login"], directory });
+  try {
+    const win = await app.browserWindow(main);
+    // Playwright forces renderer focus, so check native visibility here.
+    await main.waitForLoadState("load");
+    assert(!(await win.evaluate((w) => w.isVisible())), "login showed the native window");
+    await app.evaluate(({ app }) => app.emit("activate"));
+    await until(() => win.evaluate((w) => w.isVisible() && w.isMaximized()), "maximized window");
+    await win.evaluate((w) => w.unmaximize());
+    await until(() => win.evaluate((w) => !w.isMaximized()), "normal bounds");
+    await win.evaluate((w) => w.close());
+    await until(() => win.evaluate((w) => !w.isVisible()), "close to tray");
+    await app.evaluate(({ app }) => app.emit("activate"));
+    await until(() => win.evaluate((w) => w.isVisible()), "second show");
+    assert(!(await win.evaluate((w) => w.isMaximized())), "reapplied the old maximized state");
+  } finally {
+    await app.close();
+  }
+  assert(!JSON.parse(await readFile(stateFile, "utf8")).maximized, "restore was not saved");
+});
 
 // ---------- Signed out: every bridge capability ----------
 {
@@ -414,14 +450,14 @@ async function launch({ signedIn, args = [] }) {
     });
   }
 
-  await check("sealed: encrypted round trip", async () => {
-    const before = await joty(() => window.joty.sealed.read());
-    await joty(() => window.joty.sealed.write('[{"id":"sealed-1","text":"top secret æ"}]'));
-    const back = await joty(() => window.joty.sealed.read());
-    assert(back === '[{"id":"sealed-1","text":"top secret æ"}]', back);
-    const raw = await readFile(path.join(profile, "joty-sealed.bin"));
-    assert(!raw.toString("latin1").includes("top secret"), "plaintext on disk");
-    return `empty before: ${before === null}; ${raw.length} bytes of ciphertext`;
+  await check("sealed: signed out has no access", async () => {
+    const refused = await joty(() =>
+      window.joty.sealed.read("smoke-user", "").then(
+        () => false,
+        () => true,
+      ),
+    );
+    assert(refused, "opened sealed sheets without a session");
   });
 
   await check("window chrome: colours and Mica", async () => {
@@ -499,16 +535,11 @@ async function launch({ signedIn, args = [] }) {
     await until(() => capture.evaluate(() => window.__shown === 1), "the capture-show event");
     const info = await capture.evaluate(() => ({
       window: window.joty.window,
-      files: !!window.joty.files,
+      path: window.location.pathname,
+      extra: ["files", "run", "sealed", "clipboard", "prefs"].filter((key) => key in window.joty),
     }));
-    assert(info.window === "capture", info.window);
-    const refused = await capture.evaluate(() =>
-      window.joty.files.open("C:\\x.txt").then(
-        () => "ok",
-        (e) => e.message,
-      ),
-    );
-    assert(/Untrusted/.test(refused), refused);
+    assert(info.window === "capture" && info.path === "/capture.html", JSON.stringify(info));
+    assert(!info.extra.length, JSON.stringify(info.extra));
     await capture.evaluate(() => window.joty.capture.done());
     await until(
       () =>
@@ -536,11 +567,11 @@ async function launch({ signedIn, args = [] }) {
         ),
       "the slip to hide on blur",
     );
-    return `show round trip ${ms} ms; old capture page refused file access`;
+    return `show round trip ${ms} ms, main-only APIs absent`;
   });
 
   await check("ocr: Windows OCR reads a design screenshot", async () => {
-    const shot = "D:/GitHub/Joty/joty-work/design/shots/20-capture.png";
+    const shot = path.join(root, "../joty-work/design/shots/20-capture.png");
     if (!existsSync(shot)) return "skipped (no sample image)";
     const png = [...(await readFile(shot))];
     const text = await joty((bytes) => window.joty.ocr(new Uint8Array(bytes)), png);
@@ -800,6 +831,7 @@ async function launch({ signedIn, args = [] }) {
 {
   const { app, main, errors } = await launch({ signedIn: true, args: [textFile] });
   const api = new MockApi([{ title: "Welcome", body: "Hello from the smoke test" }]);
+  api.user.id = "smoke-user";
   await main.route(/^https?:\/\/(?!127\.0\.0\.1)/, (route) =>
     route.fulfill({ status: 404, body: "" }),
   );
@@ -840,6 +872,23 @@ async function launch({ signedIn, args = [] }) {
     return `${JSON.stringify(shell)}; page errors: ${errors.length ? errors.slice(0, 3).join(" | ") : "none"}`;
   });
   if (mounted) {
+    await check("signed in: encrypted round trip in the selected storage profile", async () => {
+      const result = await main.evaluate(async () => {
+        const { sealed, auth } = window.joty;
+        const { user } = await auth.getState();
+        const owner = window.localStorage.getItem("joty-storage-owner");
+        const before = await sealed.read(user.id, "");
+        await sealed.write('[{"id":"sealed-1","text":"top secret æ"}]', user.id, "");
+        return { before, back: await sealed.read(user.id, ""), primary: owner === user.id };
+      });
+      assert(result.primary, "fresh profile was not claimed by the first signed-in user");
+      assert(result.back === '[{"id":"sealed-1","text":"top secret æ"}]', result.back);
+      const raw = await readFile(path.join(`${profile}-signed-in`, "joty-sealed.bin"));
+      assert(!raw.toString("latin1").includes("top secret"), "plaintext on disk");
+      await main.evaluate(() => window.joty.sealed.write("[]", "smoke-user", ""));
+      return `empty before: ${result.before === null}; ${raw.length} bytes of ciphertext`;
+    });
+
     await check("signed in: the argv file opened as a file sheet", async () => {
       await until(
         () => main.evaluate(() => document.body.innerText.includes("dropped")),
@@ -848,6 +897,39 @@ async function launch({ signedIn, args = [] }) {
       );
       if (shots) await main.screenshot({ path: path.join(shots, "desktop-file-sheet.png") });
     });
+
+    await check(
+      "signed in: immediate Ctrl+S writes the latest edit in a rotated large file",
+      async () => {
+        const source =
+          "rotation fixture\r\n" + "a moderately long line in a file\r\n".repeat(18_000);
+        const editor = main.locator(".cm-content[contenteditable=true]").first();
+        try {
+          // Larger than the editor's 512 KiB batching threshold. Changing the
+          // encoding as well as the text checks the watcher-to-save handoff.
+          await writeFile(textFile, Buffer.from("\ufeff" + source, "utf16le"));
+          await until(
+            () => editor.evaluate((el) => el.textContent.includes("rotation fixture")),
+            "the new UTF-16 file",
+          );
+          await editor.focus();
+          await main.keyboard.press("Control+Home");
+          await main.keyboard.insertText("saved ");
+          await main.keyboard.press("Control+s");
+          const expected = Buffer.from("\ufeffsaved " + source, "utf16le");
+          await until(
+            async () => (await readFile(textFile)).equals(expected),
+            "the typed prefix, BOM and CRLF line endings on disk",
+          );
+        } finally {
+          await writeFile(textFile, "dropped text\n");
+        }
+        await until(
+          () => editor.evaluate((el) => el.textContent.includes("dropped text")),
+          "the restored small UTF-8 file",
+        );
+      },
+    );
 
     await check("signed in: the whole bar moves the window, its controls take clicks", async () => {
       const points = await main.evaluate(() => {
@@ -953,6 +1035,123 @@ async function launch({ signedIn, args = [] }) {
       assert(after === "2,2,2", `bar after the capture slip: ${after}, expected 2,2,2`);
       return `bar: ${drag.length} paper points move the window, ${click.length} controls click; Desk ${deskHits}; under the slip ${under}`;
     });
+
+    await check("signed in: only the main renderer stores and pushes hotkey captures", async () => {
+      const capture = await until(
+        () => app.windows().find((w) => w.url().includes("capture=1")),
+        "the hotkey window",
+      );
+      await capture.addInitScript(() => {
+        window.__opened = [];
+        const open = window.indexedDB.open.bind(window.indexedDB);
+        window.indexedDB.open = (name, ...args) => {
+          window.__opened.push(name);
+          return open(name, ...args);
+        };
+      });
+      const requests = [];
+      await capture.route(/^https?:/, (route) => {
+        requests.push(route.request().method());
+        return route.abort();
+      });
+      await capture.reload();
+      const input = capture.getByRole("textbox", { name: "Capture" });
+      await input.waitFor({ state: "attached" });
+      const refused = await main.evaluate(() =>
+        window.joty.capture.request("smoke-user", { kind: "context" }).then(
+          () => false,
+          (error) => /Untrusted/.test(error.message),
+        ),
+      );
+      assert(refused, "the main window could impersonate the slip");
+      await main.evaluate(() => window.joty.capture.show());
+      await until(() => input.evaluate((el) => document.activeElement === el), "the focused slip");
+      const context = await capture.evaluate(() =>
+        window.joty.capture.request("smoke-user", { kind: "context" }),
+      );
+      assert(context.last === null, "the active disk file appeared on the slip");
+      const text = "Only one capture from the desktop smoke test";
+      await input.fill(text);
+      await input.press("Enter");
+      const found = await until(
+        () => [...api.notes.values()].find((note) => note.body.includes(text)),
+        "the main window to push the jot",
+      );
+      await until(
+        () =>
+          app.evaluate(
+            ({ BrowserWindow }) =>
+              !BrowserWindow.getAllWindows()
+                .find((w) => w.webContents.getURL().includes("capture=1"))
+                ?.isVisible(),
+          ),
+        "the saved slip to close",
+      );
+      await main.evaluate(() => window.joty.capture.show());
+      await until(
+        () =>
+          capture
+            .locator(".j-slip__recent")
+            .innerText()
+            .then((s) => s.includes(text)),
+        "the main window's fresh recent entries",
+      );
+      assert((await input.inputValue()) === "", "submitted draft was restored");
+      assert(api.notes.get(found.id).body.split(text).length === 2, "duplicate capture");
+      assert(requests.length === 0, "the capture renderer made network requests");
+      const opened = await capture.evaluate(() => window.__opened);
+      assert(!opened.length, `the capture renderer accessed IndexedDB: ${opened.join(", ")}`);
+      await capture.evaluate(() => window.joty.capture.done());
+    });
+
+    await check(
+      "switch account: discard old in-memory stores but keep both capture drafts",
+      async () => {
+        const capture = app.windows().find((w) => w.url().includes("capture=1"));
+        const input = capture.getByRole("textbox", { name: "Capture" });
+        const change = async (owner) => {
+          const reload = main.waitForEvent("domcontentloaded", { timeout: 10000 });
+          await app.evaluate(({ app }, id) => app.emit("smoke:set-account", id), owner);
+          await reload;
+          await main.locator(".j-app").waitFor({ state: "visible", timeout: 10000 });
+        };
+        await main.evaluate(() => window.joty.capture.show());
+        await input.fill("first account draft");
+        const first = { notes: api.notes, docs: api.docs, user: api.user };
+        api.user = { ...api.user, id: "other-user" };
+        api.notes = new Map();
+        api.docs = new Map();
+        api.upsert({ title: "Second account", body: "Unrelated work" });
+        await change("other-user");
+        await main.getByText("Second account", { exact: true }).first().waitFor({ timeout: 5000 });
+        assert((await input.inputValue()) === "", "draft was shown to a different account");
+        await input.fill("second account draft");
+        const namespace = createHash("sha256").update("other-user").digest("hex").slice(0, 32);
+        const second = await main.evaluate(async (profileKey) => {
+          const { sealed } = window.joty;
+          const before = await sealed.read("other-user", profileKey);
+          await sealed.write("[]", "other-user", profileKey);
+          return { before, names: (await window.indexedDB.databases()).map((db) => db.name) };
+        }, namespace);
+        assert(second.before === null, "another account's sealed sheets were opened");
+        assert(
+          second.names.includes(`joty-sheets:${namespace}`),
+          "second account used the original mirror",
+        );
+        assert(
+          second.names.includes(`joty-outbox:${namespace}`),
+          "second account used the original outbox",
+        );
+        Object.assign(api, first);
+        await change("smoke-user");
+        assert((await input.inputValue()) === "first account draft", "the first draft was lost");
+        assert(
+          !(await main.getByText("Second account", { exact: true }).count()),
+          "retained a foreign Stack",
+        );
+        await capture.evaluate(() => window.joty.capture.done());
+      },
+    );
   }
   await app.close();
 }

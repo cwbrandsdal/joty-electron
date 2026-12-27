@@ -1,5 +1,13 @@
+const { app } = require("electron");
+
+// A second launch only forwards its arguments to the running instance.
+// Take the lock before loading the shell or reading the desktop config.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+  return;
+}
+
 const {
-  app,
   BrowserWindow,
   Menu,
   Tray,
@@ -13,7 +21,6 @@ const {
   clipboard,
   safeStorage,
 } = require("electron");
-const { autoUpdater } = require("electron-updater");
 const path = require("path");
 const fs = require("fs");
 const {
@@ -43,9 +50,10 @@ const {
 } = require("./text-files.cjs");
 const { createFollower } = require("./file-follow.cjs");
 const runBlocks = require("./run-blocks.cjs");
-const { createSealedStore } = require("./sealed-store.cjs");
+const { createSealedProfiles } = require("./sealed-store.cjs");
 const { runOcr } = require("./ocr.cjs");
 const { screenClip } = require("./screen-clip.cjs");
+const { createCaptureRelay } = require("./capture-relay.cjs");
 const {
   TITLE_BAR_HEIGHT,
   CAPTION_CONTROLS_WIDTH,
@@ -107,17 +115,27 @@ const MIME_TYPES = {
 };
 
 let auth = null;
+let admission = null;
 let mainWindow = null;
+let maximizeOnShow = false;
 let captureWindow = null;
 let captureLoaded = false;
 let captureShowPending = false;
+let captureWarmTimer = null;
+let captureWarmAt = 0;
+function currentOwner() {
+  const state = auth?.getState();
+  return state?.status === "signed-in" ? state.user?.id : undefined;
+}
+const captureRelay = createCaptureRelay(currentOwner);
 let clipping = false;
 let tray = null;
 let updaterConfigured = false;
+let autoUpdater = null;
 let isQuitting = false;
 let settings = { ...DEFAULT_SETTINGS };
 let captureHotkey = { accelerator: null, error: null };
-let sealedStore = null;
+let sealedProfiles = null;
 // Secret copies: kept out of clipboard history, cleared after a delay.
 const secretClipboard = createSecretClipboard({
   clipboard,
@@ -211,20 +229,20 @@ function registerAppProtocol(root) {
     }
 
     try {
-      const stat = await fs.promises.stat(filePath);
-      if (stat.isDirectory()) filePath = indexHtml;
-    } catch {
-      // Not a file — a client-side route; serve the shell.
-      filePath = indexHtml;
-    }
-
-    try {
-      const data = await fs.promises.readFile(filePath);
+      let data;
+      try {
+        data = await fs.promises.readFile(filePath);
+      } catch (error) {
+        // Directories and client-side routes use the same SPA shell.
+        if (!["ENOENT", "EISDIR", "ENOTDIR"].includes(error.code) || filePath === indexHtml)
+          throw error;
+        filePath = indexHtml;
+        data = await fs.promises.readFile(filePath);
+      }
       const ext = path.extname(filePath).toLowerCase();
       const headers = {
         "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
-        "Cache-Control":
-          filePath === indexHtml ? "no-store" : "public, max-age=31536000, immutable",
+        "Cache-Control": ext === ".html" ? "no-store" : "public, max-age=31536000, immutable",
       };
       if (ext === ".html") headers["Content-Security-Policy"] = CSP;
       return new Response(data, { status: 200, headers });
@@ -244,7 +262,48 @@ function broadcast(channel, payload) {
   }
 }
 
+function currentAdmission(owner = currentOwner()) {
+  if (!owner || !admission || admission.owner !== owner) return null;
+  return admission;
+}
+
+function isAdmitted(owner = currentOwner()) {
+  return currentAdmission(owner)?.status === "admitted";
+}
+
+function requireCaptureAdmitted(owner = currentOwner()) {
+  if (!owner || owner !== currentOwner()) {
+    throw new Error("Sign in to the main Joty window first");
+  }
+  const active = currentAdmission(owner);
+  if (active?.status !== "admitted") {
+    throw new Error(active?.error || "Open the main Joty window first");
+  }
+}
+
+function desktopAuthState() {
+  const state = auth?.getState() ?? { status: "signed-out", user: null, error: null };
+  const owner = state.status === "signed-in" ? state.user?.id : null;
+  const active = currentAdmission(owner);
+  return {
+    ...state,
+    admission: active ? { status: active.status, error: active.error } : null,
+  };
+}
+
+function notifyCaptureAuth() {
+  if (
+    !isQuitting &&
+    captureWindow &&
+    !captureWindow.isDestroyed() &&
+    !captureWindow.webContents.isDestroyed()
+  ) {
+    captureWindow.webContents.send("joty:auth-state", desktopAuthState());
+  }
+}
+
 function createAuthManager() {
+  let lastOwner;
   const manager = new AuthManager({
     clientId: desktopConfig.workosClientId,
     callbackPort: AUTH_CALLBACK_PORT,
@@ -260,11 +319,17 @@ function createAuthManager() {
     onStateChange: (state) => {
       // The error as its own argument: it is redacted on its own.
       log.info(`[auth] state → ${state.status}`, ...(state.error ? ["error:", state.error] : []));
-      broadcast("joty:auth-state", state);
+      if (state.status !== "signed-in" || state.user?.id !== lastOwner) {
+        admission = null;
+        captureRelay.reset();
+      }
+      lastOwner = state.user?.id;
+      broadcast("joty:auth-state", desktopAuthState());
     },
     logger: log,
   });
   manager.initialize();
+  lastOwner = manager.getState().user?.id;
   log.info(`[auth] initialized: ${manager.getState().status}`);
   return manager;
 }
@@ -298,6 +363,27 @@ function configureAutoUpdater() {
 
   updateAppUpdateState({ phase: "idle", currentVersion: app.getVersion() });
 
+  const check = () => {
+    if (isQuitting) return;
+    void checkForAppUpdates().catch((error) => {
+      updateAppUpdateState({
+        ...appUpdateState,
+        phase: "error",
+        currentVersion: app.getVersion(),
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+  setTimeout(check, 3000);
+  // Re-check every 6 hours so a long-running install eventually sees updates.
+  setInterval(check, 6 * 60 * 60 * 1000);
+}
+
+// Both an early manual check and the scheduled check must install the same
+// listeners. Loading electron-updater and its dependencies can wait until then.
+function getAutoUpdater() {
+  if (autoUpdater) return autoUpdater;
+  autoUpdater = require("electron-updater").autoUpdater;
   autoUpdater.autoDownload = settings.autoDownloadUpdates;
   autoUpdater.autoInstallOnAppQuit = true;
 
@@ -377,19 +463,7 @@ function configureAutoUpdater() {
     });
   });
 
-  const check = () =>
-    autoUpdater.checkForUpdates().catch((error) => {
-      updateAppUpdateState({
-        ...appUpdateState,
-        phase: "error",
-        currentVersion: app.getVersion(),
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
-
-  setTimeout(check, 3000);
-  // Re-check every 6 hours so a long-running install eventually sees updates.
-  setInterval(check, 6 * 60 * 60 * 1000);
+  return autoUpdater;
 }
 
 async function checkForAppUpdates() {
@@ -401,12 +475,12 @@ async function checkForAppUpdates() {
     });
     return appUpdateState;
   }
-  await autoUpdater.checkForUpdates();
+  await getAutoUpdater().checkForUpdates();
   return appUpdateState;
 }
 
 function installAppUpdate() {
-  if (appUpdateState.phase !== "downloaded") return;
+  if (!autoUpdater || appUpdateState.phase !== "downloaded") return;
   isQuitting = true;
   setImmediate(() => autoUpdater.quitAndInstall());
 }
@@ -417,7 +491,7 @@ function applySettings() {
   if (!isDev) {
     app.setLoginItemSettings({ openAtLogin: settings.launchAtLogin, args: [LOGIN_ARG] });
   }
-  autoUpdater.autoDownload = settings.autoDownloadUpdates;
+  if (autoUpdater) autoUpdater.autoDownload = settings.autoDownloadUpdates;
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.setZoomFactor(settings.zoomFactor || 1);
   }
@@ -533,9 +607,24 @@ function displayHotkey(value) {
 
 // --- Renderer messaging ---
 
+function mainCanReceiveWorkspaceEvent() {
+  return (
+    isAdmitted() &&
+    !!mainWindow &&
+    !mainWindow.isDestroyed() &&
+    !mainWindow.webContents.isDestroyed() &&
+    isSelfUrl(mainWindow.webContents.getURL())
+  );
+}
+
 function sendMenuAction(action) {
-  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+  if (!mainCanReceiveWorkspaceEvent()) return;
   mainWindow.webContents.send("joty:menu-action", action);
+}
+
+function sendOpenNote(id) {
+  if (!mainCanReceiveWorkspaceEvent()) return;
+  mainWindow.webContents.send("joty:open-note", id);
 }
 
 function focusMainWindow() {
@@ -563,8 +652,7 @@ function handleDeepLink(url) {
     } else if (host === "note") {
       const id = parsed.pathname.replace(/^\/+/, "");
       focusMainWindow();
-      if (/^[\w-]{1,128}$/.test(id) && mainWindow)
-        mainWindow.webContents.send("joty:open-note", id);
+      if (/^[\w-]{1,128}$/.test(id)) sendOpenNote(id);
     }
   } catch {
     // Malformed deep link — ignore.
@@ -604,16 +692,57 @@ async function openFileArguments(argv, workingDirectory) {
 
 const pathKey = (p) =>
   process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+const MAX_LAST_BASELINES = 100;
+const MAX_WATCH_BASELINE_HISTORY = 16;
 const followers = new Map(); // pathKey -> { follower, watches: Set<watchId> }
-const watches = new Map(); // watchId -> { key, contents }
-const lastBaselines = new Map(); // pathKey -> baseline of the last read/write
+const activeWrites = new Map(); // pathKey -> in-flight joty:files-write count
+let mainWindowHidden = false;
+
+function setFollowersPaused(paused) {
+  mainWindowHidden = paused;
+  for (const entry of followers.values()) entry.follower.setPaused?.(paused);
+}
+const watches = new Map(); // watchId -> { key, contents, sentSeq, rebaseSeq, baselines }
+const lastBaselines = new Map(); // pathKey -> baseline of the last read/write/unwatch
+
+function saveLastBaseline(key, baseline) {
+  lastBaselines.delete(key);
+  if (!baseline) return;
+  lastBaselines.set(key, baseline);
+  if (lastBaselines.size > MAX_LAST_BASELINES) {
+    lastBaselines.delete(lastBaselines.keys().next().value);
+  }
+}
 
 function rememberBaseline(filePath, baseline) {
   const key = pathKey(filePath);
-  lastBaselines.delete(key);
-  lastBaselines.set(key, baseline);
-  if (lastBaselines.size > 100) lastBaselines.delete(lastBaselines.keys().next().value);
-  followers.get(key)?.follower.rebase(baseline);
+  saveLastBaseline(key, baseline);
+  const entry = followers.get(key);
+  if (!entry) return;
+  entry.follower.rebase(baseline);
+  for (const id of entry.watches) {
+    const watch = watches.get(id);
+    if (!watch) continue;
+    watch.rebaseSeq = watch.sentSeq;
+    watch.baselines.clear();
+    if (baseline) watch.baselines.set(watch.sentSeq, baseline);
+  }
+}
+
+function beginFileWrite(keys) {
+  for (const key of keys) {
+    activeWrites.set(key, (activeWrites.get(key) ?? 0) + 1);
+    followers.get(key)?.follower.beginWrite?.();
+  }
+}
+
+function endFileWrite(keys, rebased) {
+  for (const key of keys) {
+    const next = (activeWrites.get(key) ?? 1) - 1;
+    if (next <= 0) activeWrites.delete(key);
+    else activeWrites.set(key, next);
+    followers.get(key)?.follower.endWrite?.(rebased);
+  }
 }
 
 function rememberRecent(filePath) {
@@ -629,25 +758,48 @@ function startWatch(watchId, filePath, contents) {
   const key = pathKey(filePath);
   let entry = followers.get(key);
   if (!entry) {
+    const saved = lastBaselines.get(key);
     entry = { watches: new Set(), follower: null };
     entry.follower = createFollower(filePath, {
-      baseline: lastBaselines.get(key),
+      baseline: saved,
+      // Unknown baseline (e.g. LRU eviction or unacked unwatch): reconcile
+      // with a clean replace rather than silently adopting disk changes.
+      reconcileOnMissingBaseline: !saved,
+      paused: mainWindowHidden,
       onEvent: (event) => {
+        const snapshot = entry.follower.baseline?.() ?? null;
         for (const id of entry.watches) {
           const watch = watches.get(id);
-          if (watch && !watch.contents.isDestroyed()) {
-            watch.contents.send("joty:files-watch-event", { watchId: id, event });
+          if (!watch || watch.contents.isDestroyed()) continue;
+          const seq = ++watch.sentSeq;
+          if (snapshot) {
+            watch.baselines.set(seq, snapshot);
+            if (watch.baselines.size > MAX_WATCH_BASELINE_HISTORY) {
+              watch.baselines.delete(watch.baselines.keys().next().value);
+            }
           }
+          watch.contents.send("joty:files-watch-event", { watchId: id, seq, event });
         }
       },
     });
+    const pendingWrites = activeWrites.get(key) ?? 0;
+    for (let i = 0; i < pendingWrites; i++) entry.follower.beginWrite?.();
     followers.set(key, entry);
   }
+  const initialBaseline = entry.follower.baseline?.() ?? null;
+  const watchBaselines = new Map();
+  if (initialBaseline) watchBaselines.set(0, initialBaseline);
   entry.watches.add(watchId);
-  watches.set(watchId, { key, contents });
+  watches.set(watchId, {
+    key,
+    contents,
+    sentSeq: 0,
+    rebaseSeq: 0,
+    baselines: watchBaselines,
+  });
 }
 
-function stopWatch(watchId) {
+function stopWatch(watchId, ackSeq) {
   const watch = watches.get(watchId);
   if (!watch) return;
   watches.delete(watchId);
@@ -655,6 +807,22 @@ function stopWatch(watchId) {
   if (!entry) return;
   entry.watches.delete(watchId);
   if (!entry.watches.size) {
+    // Persist the baseline matching what the renderer actually received so
+    // reopening resumes cleanly without duplicating or dropping in-flight IPC.
+    const current = entry.follower.baseline?.() ?? null;
+    if (watch.sentSeq === watch.rebaseSeq) {
+      if (current) saveLastBaseline(watch.key, current);
+    } else if (typeof ackSeq === "number" && ackSeq === watch.sentSeq) {
+      if (current) saveLastBaseline(watch.key, current);
+    } else if (
+      typeof ackSeq === "number" &&
+      ackSeq >= watch.rebaseSeq &&
+      watch.baselines.has(ackSeq)
+    ) {
+      saveLastBaseline(watch.key, watch.baselines.get(ackSeq));
+    } else {
+      lastBaselines.delete(watch.key);
+    }
     entry.follower.close();
     followers.delete(watch.key);
   }
@@ -691,6 +859,10 @@ function startRunFor(runId, req, contents) {
 
 /** Forget a renderer's watches and stop its runs (reload, navigation, close). */
 function releaseRendererResources(contents) {
+  const hadAdmission = admission !== null;
+  admission = null;
+  captureRelay.reset();
+  if (hadAdmission) notifyCaptureAuth();
   for (const [id, watch] of watches) if (watch.contents === contents) stopWatch(id);
   for (const [id, run] of runs) {
     if (run.contents === contents) {
@@ -710,7 +882,20 @@ function captureBounds() {
   return { x: Math.round(area.x + (area.width - width) / 2), y: area.y, width, height };
 }
 
+function scheduleCaptureWarm(delayMs) {
+  if (isQuitting || (captureWindow && !captureWindow.isDestroyed())) return;
+  // The relay may already be ready when the main load event arrives.
+  const due = Date.now() + delayMs;
+  if (captureWarmTimer && captureWarmAt <= due) return;
+  clearTimeout(captureWarmTimer);
+  captureWarmAt = due;
+  captureWarmTimer = setTimeout(createCaptureWindow, delayMs);
+}
+
 function createCaptureWindow() {
+  clearTimeout(captureWarmTimer);
+  captureWarmTimer = null;
+  if (isQuitting || (captureWindow && !captureWindow.isDestroyed())) return;
   captureLoaded = false;
   captureWindow = new BrowserWindow({
     ...CAPTURE_SIZE,
@@ -731,8 +916,9 @@ function createCaptureWindow() {
       contextIsolation: true,
       sandbox: true,
       spellcheck: true,
-      // The hidden slip must react instantly to the hotkey.
-      backgroundThrottling: false,
+      // Allow Chromium to throttle and trim GPU surfaces while hidden;
+      // showCapture() disables throttling before presenting the slip.
+      backgroundThrottling: true,
       preload: path.join(__dirname, "preload.cjs"),
       additionalArguments: [`--joty-version=${app.getVersion()}`, "--joty-window=capture"],
     },
@@ -744,6 +930,7 @@ function createCaptureWindow() {
   win.webContents.on("did-finish-load", () => {
     captureLoaded = true;
     if (captureShowPending) showCapture();
+    else if (!win.isDestroyed() && !win.isVisible()) win.hide();
   });
   win.on("blur", () => {
     if (!clipping) hideCapture();
@@ -765,11 +952,16 @@ function createCaptureWindow() {
       if (!isQuitting && (!captureWindow || captureWindow.isDestroyed())) createCaptureWindow();
     }, 1000);
   });
-  win.loadURL(`${appBaseUrl()}/?capture=1`);
+  win.loadURL(`${appBaseUrl()}/capture.html?capture=1`);
 }
 
 function showCapture() {
+  if (isQuitting) return;
+  if (currentOwner() && !admission && (!mainWindow || mainWindow.isDestroyed())) {
+    void createWindow(true);
+  }
   if (!captureWindow || captureWindow.isDestroyed()) createCaptureWindow();
+  captureWindow.webContents.setBackgroundThrottling(false);
   if (!captureLoaded) {
     captureShowPending = true;
     return;
@@ -785,7 +977,12 @@ function showCapture() {
 
 function hideCapture() {
   captureShowPending = false;
-  if (!captureWindow || captureWindow.isDestroyed() || !captureWindow.isVisible()) return;
+  if (!captureWindow || captureWindow.isDestroyed() || captureWindow.webContents.isDestroyed())
+    return;
+  // A cold show disables throttling even before the window is visible.
+  // Restore it on cancellation so the eventual hide also reaches Chromium.
+  captureWindow.webContents.setBackgroundThrottling(true);
+  if (!captureWindow.isVisible()) return;
   captureWindow.hide();
   captureWindow.webContents.send("joty:capture-hide");
 }
@@ -916,7 +1113,7 @@ function createTray() {
 
 function persistWindowState() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  const maximized = mainWindow.isMaximized();
+  const maximized = maximizeOnShow || mainWindow.isMaximized();
   // Save the normal bounds, not the maximized ones, so un-maximize restores well.
   const bounds = mainWindow.getNormalBounds();
   saveWindowState({ ...bounds, maximized });
@@ -1050,7 +1247,7 @@ function guardNavigation(win) {
   });
 }
 
-async function createWindow() {
+async function createWindow(startHidden = false) {
   const saved = usableWindowState(loadWindowState());
   const material = settings.windowChrome?.material === "mica" && micaSupported ? "mica" : "none";
   mainWindow = new BrowserWindow({
@@ -1084,7 +1281,9 @@ async function createWindow() {
   });
   const win = mainWindow;
 
-  if (saved?.maximized) win.maximize();
+  // On Windows maximize() also shows a hidden window. Keep a tray launch
+  // hidden, even when the previous session ended maximized.
+  maximizeOnShow = !!saved?.maximized;
 
   guardNavigation(win);
   attachContextMenu(win.webContents);
@@ -1113,18 +1312,41 @@ async function createWindow() {
     if (direction === "in") setZoom(ZOOM_STEPS.find((z) => z > current + 0.001) ?? current);
     else setZoom([...ZOOM_STEPS].reverse().find((z) => z < current - 0.001) ?? current);
   });
-  win.webContents.on("did-start-navigation", (details) => {
+  // The BrowserWindow may already be destroyed when WebContents emits
+  // "destroyed". Keep the original identity for watch and process cleanup.
+  const contents = win.webContents;
+  contents.on("did-start-navigation", (details) => {
     if (!details.isMainFrame || details.isSameDocument) return;
     // A reload or navigation drops the page's subscriptions.
     fileOpen.ready = false;
-    releaseRendererResources(win.webContents);
+    releaseRendererResources(contents);
   });
-  win.webContents.on("destroyed", () => releaseRendererResources(win.webContents));
+  // Clear again on commit so an in-flight IPC from the dying page cannot
+  // carry stale admission or relay state into the replacement document.
+  contents.on("did-navigate", () => {
+    fileOpen.ready = false;
+    releaseRendererResources(contents);
+  });
+  contents.once("destroyed", () => releaseRendererResources(contents));
+  contents.on("render-process-gone", () => releaseRendererResources(contents));
 
   // Launched at sign-in with the tray on: stay warm but out of the way.
-  const startHidden = process.argv.includes(LOGIN_ARG) && settings.minimizeToTray;
+  setFollowersPaused(startHidden);
   win.once("ready-to-show", () => {
     if (!startHidden) win.show();
+    else if (!win.isDestroyed() && !win.isVisible()) win.hide();
+  });
+  win.on("hide", () => setFollowersPaused(true));
+  win.on("minimize", () => setFollowersPaused(true));
+  win.on("show", () => {
+    if (maximizeOnShow) {
+      maximizeOnShow = false;
+      win.maximize();
+    }
+    if (!win.isMinimized()) setFollowersPaused(false);
+  });
+  win.on("restore", () => {
+    if (win.isVisible()) setFollowersPaused(false);
   });
 
   // Minimize-to-tray: intercept close unless the app is really quitting.
@@ -1144,6 +1366,8 @@ async function createWindow() {
   // Coming back to the window is a good moment to make sure the token is
   // fresh (covers long idle periods where timers may have been throttled).
   win.on("focus", () => {
+    // Native visibility/minimize flags can lag show and restore on Windows.
+    setFollowersPaused(false);
     auth?.onResume();
     onMainFocusChanged(true);
   });
@@ -1260,8 +1484,11 @@ async function pickFiles() {
 
 async function openFile(filePath) {
   const { result, baseline } = await readTextFile(absolutePath(filePath));
-  rememberBaseline(result.path, baseline);
-  if (result.path !== filePath) rememberBaseline(filePath, baseline);
+  // A duplicate open focuses the live sheet. Rebasing a running follower to
+  // this separate snapshot could skip appends the renderer has yet to see.
+  for (const key of new Set([pathKey(result.path), pathKey(filePath)])) {
+    if (!followers.has(key)) saveLastBaseline(key, baseline);
+  }
   rememberRecent(result.path);
   return result;
 }
@@ -1297,14 +1524,43 @@ async function ocrPng(png) {
 
 function registerIpc() {
   // Authentication (the main and capture windows both need a token).
-  handle("joty:auth-get-state", [], () => auth.getState());
-  handle("joty:auth-get-access-token", [], () => auth.getAccessToken());
-  handle("joty:auth-sign-in", ["main"], (_event, returnTo) => auth.signIn(returnTo));
-  handle("joty:auth-sign-out", ["main"], async () => {
-    await auth.signOut();
-    // Land on the landing page rather than a protected route.
-    mainWindow?.loadURL(`${appBaseUrl()}/`);
+  handle("joty:auth-get-state", [], () => desktopAuthState());
+  handle("joty:auth-get-access-token", [], async (event, owner) => {
+    if (!owner || owner !== currentOwner()) throw new Error("The signed-in account changed.");
+    const capture = senderKind(event) === "capture";
+    if (capture) requireCaptureAdmitted(owner);
+    const result = await auth.getAccessToken();
+    if (owner !== currentOwner()) throw new Error("The signed-in account changed.");
+    if (capture) requireCaptureAdmitted(owner);
+    return result;
   });
+  handle("joty:auth-set-admission", ["main"], (_event, owner, next) => {
+    if (!owner || owner !== currentOwner()) return;
+    if (next?.status !== "admitted" && next?.status !== "denied") {
+      throw new Error("Invalid admission state.");
+    }
+    const error =
+      next.status === "denied"
+        ? typeof next.error === "string" && next.error.trim()
+          ? next.error.slice(0, 500)
+          : "Joty access could not be checked. Try again."
+        : null;
+    if (
+      admission?.owner === owner &&
+      admission.status === next.status &&
+      admission.error === error
+    ) {
+      return;
+    }
+    admission = { owner, status: next.status, error };
+    if (next.status === "denied") captureRelay.reset();
+    if (next.status === "admitted") scheduleCaptureWarm(0);
+    notifyCaptureAuth();
+  });
+  handle("joty:auth-sign-in", ["main"], (_event, returnTo) => auth.signIn(returnTo));
+  // The local state event already returns the renderer to the landing page.
+  // A late remote logout must never navigate a subsequent session.
+  handle("joty:auth-sign-out", ["main"], () => auth.signOut());
 
   handle("joty:log", [], (_event, level, message) => logRendererMessage(log, level, message));
   handle("joty:copy-diagnostics", [], () => {
@@ -1340,7 +1596,7 @@ function registerIpc() {
       });
       return appUpdateState;
     }
-    await autoUpdater.downloadUpdate();
+    await getAutoUpdater().downloadUpdate();
     return appUpdateState;
   });
   handle("joty:install-app-update", ["main"], async () => installAppUpdate());
@@ -1370,14 +1626,13 @@ function registerIpc() {
     const color = parseColor(colors?.color);
     const symbolColor = parseColor(colors?.symbolColor);
     if (!color || !symbolColor) throw new Error("Colours must be CSS hex or rgb() values.");
-    settings = saveSettings({
-      ...settings,
-      windowChrome: {
-        ...settings.windowChrome,
-        color: colors.color,
-        symbolColor: colors.symbolColor,
-      },
-    });
+    const chrome = settings.windowChrome;
+    if (chrome?.color !== colors.color || chrome?.symbolColor !== colors.symbolColor) {
+      settings = saveSettings({
+        ...settings,
+        windowChrome: { ...chrome, color: colors.color, symbolColor: colors.symbolColor },
+      });
+    }
     mainWindow.setTitleBarOverlay(overlayOptions());
     // A translucent skin colour (Vellum) is not a usable window background.
     if (settings.windowChrome.material !== "mica" && color.a === 1) {
@@ -1387,7 +1642,12 @@ function registerIpc() {
   handle("joty:window-set-material", ["main"], (_event, material) => {
     if (material !== "mica" && material !== "none") throw new Error("Unknown material.");
     const effective = applyMaterial(material);
-    settings = saveSettings({ ...settings, windowChrome: { ...settings.windowChrome, material } });
+    if (settings.windowChrome?.material !== material) {
+      settings = saveSettings({
+        ...settings,
+        windowChrome: { ...settings.windowChrome, material },
+      });
+    }
     return { material: effective, supported: micaSupported };
   });
 
@@ -1401,19 +1661,28 @@ function registerIpc() {
     if (!opts || typeof opts.encoding !== "string" || typeof opts.eol !== "string") {
       throw new Error("Encoding and line ending are required.");
     }
-    const written = await writeTextFile(target, text, { encoding: opts.encoding, eol: opts.eol });
-    rememberBaseline(written.path, written.baseline);
-    if (written.path !== target) rememberBaseline(target, written.baseline);
-    rememberRecent(written.path);
-    return { size: written.size, mtimeMs: written.mtimeMs };
+    const canonical = await fs.promises.realpath(target).catch(() => target);
+    const lockedKeys = [...new Set([pathKey(target), pathKey(canonical)])];
+    beginFileWrite(lockedKeys);
+    let written = null;
+    try {
+      written = await writeTextFile(target, text, { encoding: opts.encoding, eol: opts.eol });
+      rememberBaseline(written.path, written.baseline);
+      if (pathKey(written.path) !== pathKey(target)) rememberBaseline(target, written.baseline);
+      rememberRecent(written.path);
+      return { size: written.size, mtimeMs: written.mtimeMs };
+    } finally {
+      endFileWrite(lockedKeys, !!written);
+    }
   });
   handle("joty:files-watch", ["main"], (event, watchId, filePath) => {
     if (!validId(watchId)) throw new Error("Invalid watch.");
     stopWatch(watchId);
     startWatch(watchId, absolutePath(filePath), event.sender);
   });
-  handle("joty:files-unwatch", ["main"], (_event, watchId) => {
-    if (validId(watchId)) stopWatch(watchId);
+  handle("joty:files-unwatch", ["main"], (_event, watchId, ackSeq) => {
+    const seq = Number.isInteger(ackSeq) && ackSeq >= 0 ? ackSeq : undefined;
+    if (validId(watchId)) stopWatch(watchId, seq);
   });
   handle("joty:files-recent", ["main"], () => loadRecentFiles());
   handle("joty:files-reveal", ["main"], (_event, filePath) => {
@@ -1465,24 +1734,46 @@ function registerIpc() {
   });
 
   // Sealed sheets.
-  handle("joty:sealed-read", ["main"], () => sealedStore.read());
-  handle("joty:sealed-write", ["main"], (_event, payload) => sealedStore.write(payload));
+  handle("joty:sealed-has-legacy", ["main"], () => sealedProfiles.hasLegacy());
+  handle("joty:sealed-read", ["main"], (_event, owner, namespace) => {
+    const store = sealedProfiles.get(owner, namespace);
+    if (!isAdmitted(owner)) {
+      throw new Error(currentAdmission(owner)?.error || "Sign in to the main Joty window first.");
+    }
+    return store.read();
+  });
+  handle("joty:sealed-write", ["main"], (_event, payload, owner, namespace) => {
+    const store = sealedProfiles.get(owner, namespace);
+    if (!isAdmitted(owner)) {
+      throw new Error(currentAdmission(owner)?.error || "Sign in to the main Joty window first.");
+    }
+    return store.write(payload);
+  });
 
   // Screen clip and OCR.
   handle("joty:screen-clip", [], async (event) => {
+    if (senderKind(event) === "capture") requireCaptureAdmitted();
+    if (clipping) throw new Error("A screen clip is already in progress.");
     const sender = BrowserWindow.fromWebContents(event.sender);
     clipping = true;
-    let result;
     try {
-      result = await screenClip({ windows: [mainWindow, captureWindow], focusAfter: sender, log });
+      const result = await screenClip({
+        windows: [mainWindow, captureWindow],
+        focusAfter: sender,
+        log,
+      });
+      if (!result) return null;
+      // A blur during OCR must not hide or throttle the waiting capture slip.
+      const text = await ocrPng(result.png).catch(() => "");
+      // Empty text means OCR ran and found nothing. Null asks older
+      // renderers to start another OCR process for the very same image.
+      return { png: result.png, text };
     } finally {
       clipping = false;
     }
-    if (!result) return null;
-    const text = await ocrPng(result.png).catch(() => "");
-    return { png: result.png, text: text || null };
   });
-  handle("joty:ocr", [], (_event, png) => {
+  handle("joty:ocr", [], (event, png) => {
+    if (senderKind(event) === "capture") requireCaptureAdmitted();
     if (!(png instanceof Uint8Array) || png.length > 64 * 1024 * 1024)
       throw new Error("Invalid image.");
     return ocrPng(Buffer.from(png.buffer, png.byteOffset, png.byteLength));
@@ -1491,6 +1782,19 @@ function registerIpc() {
   // Quick capture window.
   handle("joty:capture-done", ["capture"], () => hideCapture());
   handle("joty:capture-show", ["main"], () => showCapture());
+  handle("joty:capture-request", ["capture"], (_event, owner, action) => {
+    requireCaptureAdmitted(owner);
+    return captureRelay.request(owner, action);
+  });
+  handle("joty:capture-listen", ["main"], (event, owner) => {
+    if (owner && !isAdmitted(owner)) return;
+    captureRelay.listen(event.senderFrame, owner);
+    // Sign-in can finish after the initial navigation.
+    if (owner) scheduleCaptureWarm(0);
+  });
+  handle("joty:capture-reply", ["main"], (event, id, value) =>
+    captureRelay.reply(event.senderFrame, id, value),
+  );
   handle("joty:is-quick-capture", [], (event) => senderKind(event) === "capture");
   handle("joty:close-quick-capture", ["capture"], () => hideCapture());
 
@@ -1515,10 +1819,7 @@ function registerIpc() {
 
 // --- App lifecycle + single-instance ---
 
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-} else {
+function registerAppEvents() {
   app.on("second-instance", (_event, argv, workingDirectory) => {
     // A deep link launched the second instance (Windows passes it in argv).
     const deepLink = argv.find((arg) => arg.startsWith(`${PROTOCOL}://`));
@@ -1553,13 +1854,10 @@ if (!gotLock) {
     );
     settings = loadSettings();
     log.info("settings", settings);
-    // Query files that a crashed or killed run left in %TEMP%.
-    void runBlocks.sweepTempFiles().then((removed) => {
-      if (removed) log.info(`[run] removed ${removed} leftover temp query file(s)`);
-    });
-    sealedStore = createSealedStore({
-      file: path.join(app.getPath("userData"), "joty-sealed.bin"),
+    sealedProfiles = createSealedProfiles({
+      directory: app.getPath("userData"),
       safeStorage,
+      currentOwner,
     });
 
     if (isDev && process.argv.length >= 2) {
@@ -1575,12 +1873,24 @@ if (!gotLock) {
     registerIpc();
     createTray();
 
-    return createWindow().then(() => {
+    return createWindow(process.argv.includes(LOGIN_ARG) && settings.minimizeToTray).then(() => {
       applySettings();
       registerCaptureHotkey(settings.quickCaptureShortcut);
       if (captureHotkey.error) log.warn("[capture]", captureHotkey.error);
-      // Pre-warm the capture slip so the hotkey shows it at once.
-      createCaptureWindow();
+      // Give the notes window the first turn at the renderer assets. An
+      // earlier hotkey creates the slip immediately. A slow or failed main
+      // navigation must not prevent the slip from warming up.
+      scheduleCaptureWarm(5000);
+      mainWindow.webContents.once("did-finish-load", () => {
+        scheduleCaptureWarm(currentOwner() ? 0 : 1500);
+      });
+      // Reading the entire temp directory competes with startup file reads.
+      setTimeout(() => {
+        if (isQuitting) return;
+        void runBlocks.sweepTempFiles().then((removed) => {
+          if (removed) log.info(`[run] removed ${removed} leftover temp query file(s)`);
+        });
+      }, 5000);
       void openFileArguments(process.argv, process.cwd());
       // A deep link may have launched the very first instance (Windows).
       const deepLink = process.argv.find((arg) => arg.startsWith(`${PROTOCOL}://`));
@@ -1590,6 +1900,9 @@ if (!gotLock) {
 
   app.on("before-quit", () => {
     isQuitting = true;
+    clearTimeout(captureWarmTimer);
+    admission = null;
+    captureRelay.reset();
     log.info("quitting");
     persistWindowState();
   });
@@ -1618,3 +1931,5 @@ if (!gotLock) {
     else focusMainWindow();
   });
 }
+
+registerAppEvents();

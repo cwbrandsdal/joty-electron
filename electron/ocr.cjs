@@ -6,6 +6,7 @@ const fsp = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
+const { setTimeout: delay } = require("node:timers/promises");
 const { randomUUID } = require("node:crypto");
 const { redactSecrets } = require("./redact.cjs");
 
@@ -22,11 +23,42 @@ function windowsPowerShell() {
   );
 }
 
+// An OCR process killed on timeout can briefly retain the image handle.
+async function removeImage(image, log) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fsp.unlink(image);
+      return;
+    } catch (error) {
+      if (error.code === "ENOENT") return;
+      if (attempt >= 4 || !["EBUSY", "EPERM", "EACCES"].includes(error.code)) {
+        log?.warn("[ocr] could not remove the temporary image");
+        return;
+      }
+      await delay(25 * (attempt + 1));
+    }
+  }
+}
+
 async function recognize(png, { scriptPath, tmpDir = os.tmpdir(), log }) {
   if (process.platform !== "win32") return "";
   const image = path.join(tmpDir, `joty-ocr-${randomUUID()}.png`);
-  await fsp.writeFile(image, png, { flag: "wx", mode: 0o600 });
+  if (!(png instanceof Uint8Array) || !png.length) {
+    log?.warn("[ocr] invalid image");
+    return "";
+  }
+  let file;
+  let ready = false;
   try {
+    // Only an exclusive open gives us a file to clean up. A failed
+    // write can still leave part of a screenshot on disk.
+    file = await fsp.open(image, "wx", 0o600);
+    try {
+      await file.writeFile(png);
+    } finally {
+      await file.close();
+    }
+    ready = true;
     const stdout = await new Promise((resolve, reject) => {
       execFile(
         windowsPowerShell(),
@@ -66,10 +98,10 @@ async function recognize(png, { scriptPath, tmpDir = os.tmpdir(), log }) {
     const lines = Array.isArray(value.lines) ? value.lines : value.lines ? [value.lines] : [];
     return lines.map(String).join("\n") || String(value.text ?? "");
   } catch (error) {
-    log?.warn("[ocr] unavailable:", error.message);
+    log?.warn("[ocr] unavailable:", ready ? error.message : "could not write the temporary image");
     return "";
   } finally {
-    await fsp.rm(image, { force: true }).catch(() => {});
+    if (file) await removeImage(image, log);
   }
 }
 
