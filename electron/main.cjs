@@ -115,6 +115,7 @@ const MIME_TYPES = {
 };
 
 let auth = null;
+let admission = null;
 let mainWindow = null;
 let maximizeOnShow = false;
 let captureWindow = null;
@@ -261,6 +262,46 @@ function broadcast(channel, payload) {
   }
 }
 
+function currentAdmission(owner = currentOwner()) {
+  if (!owner || !admission || admission.owner !== owner) return null;
+  return admission;
+}
+
+function isAdmitted(owner = currentOwner()) {
+  return currentAdmission(owner)?.status === "admitted";
+}
+
+function requireCaptureAdmitted(owner = currentOwner()) {
+  if (!owner || owner !== currentOwner()) {
+    throw new Error("Sign in to the main Joty window first");
+  }
+  const active = currentAdmission(owner);
+  if (active?.status !== "admitted") {
+    throw new Error(active?.error || "Open the main Joty window first");
+  }
+}
+
+function desktopAuthState() {
+  const state = auth?.getState() ?? { status: "signed-out", user: null, error: null };
+  const owner = state.status === "signed-in" ? state.user?.id : null;
+  const active = currentAdmission(owner);
+  return {
+    ...state,
+    admission: active ? { status: active.status, error: active.error } : null,
+  };
+}
+
+function notifyCaptureAuth() {
+  if (
+    !isQuitting &&
+    captureWindow &&
+    !captureWindow.isDestroyed() &&
+    !captureWindow.webContents.isDestroyed()
+  ) {
+    captureWindow.webContents.send("joty:auth-state", desktopAuthState());
+  }
+}
+
 function createAuthManager() {
   let lastOwner;
   const manager = new AuthManager({
@@ -278,9 +319,12 @@ function createAuthManager() {
     onStateChange: (state) => {
       // The error as its own argument: it is redacted on its own.
       log.info(`[auth] state → ${state.status}`, ...(state.error ? ["error:", state.error] : []));
-      if (state.status !== "signed-in" || state.user?.id !== lastOwner) captureRelay.reset();
+      if (state.status !== "signed-in" || state.user?.id !== lastOwner) {
+        admission = null;
+        captureRelay.reset();
+      }
       lastOwner = state.user?.id;
-      broadcast("joty:auth-state", state);
+      broadcast("joty:auth-state", desktopAuthState());
     },
     logger: log,
   });
@@ -563,9 +607,24 @@ function displayHotkey(value) {
 
 // --- Renderer messaging ---
 
+function mainCanReceiveWorkspaceEvent() {
+  return (
+    isAdmitted() &&
+    !!mainWindow &&
+    !mainWindow.isDestroyed() &&
+    !mainWindow.webContents.isDestroyed() &&
+    isSelfUrl(mainWindow.webContents.getURL())
+  );
+}
+
 function sendMenuAction(action) {
-  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+  if (!mainCanReceiveWorkspaceEvent()) return;
   mainWindow.webContents.send("joty:menu-action", action);
+}
+
+function sendOpenNote(id) {
+  if (!mainCanReceiveWorkspaceEvent()) return;
+  mainWindow.webContents.send("joty:open-note", id);
 }
 
 function focusMainWindow() {
@@ -593,8 +652,7 @@ function handleDeepLink(url) {
     } else if (host === "note") {
       const id = parsed.pathname.replace(/^\/+/, "");
       focusMainWindow();
-      if (/^[\w-]{1,128}$/.test(id) && mainWindow)
-        mainWindow.webContents.send("joty:open-note", id);
+      if (/^[\w-]{1,128}$/.test(id)) sendOpenNote(id);
     }
   } catch {
     // Malformed deep link — ignore.
@@ -801,7 +859,10 @@ function startRunFor(runId, req, contents) {
 
 /** Forget a renderer's watches and stop its runs (reload, navigation, close). */
 function releaseRendererResources(contents) {
+  const hadAdmission = admission !== null;
+  admission = null;
   captureRelay.reset();
+  if (hadAdmission) notifyCaptureAuth();
   for (const [id, watch] of watches) if (watch.contents === contents) stopWatch(id);
   for (const [id, run] of runs) {
     if (run.contents === contents) {
@@ -896,6 +957,9 @@ function createCaptureWindow() {
 
 function showCapture() {
   if (isQuitting) return;
+  if (currentOwner() && !admission && (!mainWindow || mainWindow.isDestroyed())) {
+    void createWindow(true);
+  }
   if (!captureWindow || captureWindow.isDestroyed()) createCaptureWindow();
   captureWindow.webContents.setBackgroundThrottling(false);
   if (!captureLoaded) {
@@ -1257,6 +1321,12 @@ async function createWindow(startHidden = false) {
     fileOpen.ready = false;
     releaseRendererResources(contents);
   });
+  // Clear again on commit so an in-flight IPC from the dying page cannot
+  // carry stale admission or relay state into the replacement document.
+  contents.on("did-navigate", () => {
+    fileOpen.ready = false;
+    releaseRendererResources(contents);
+  });
   contents.once("destroyed", () => releaseRendererResources(contents));
   contents.on("render-process-gone", () => releaseRendererResources(contents));
 
@@ -1454,12 +1524,38 @@ async function ocrPng(png) {
 
 function registerIpc() {
   // Authentication (the main and capture windows both need a token).
-  handle("joty:auth-get-state", [], () => auth.getState());
-  handle("joty:auth-get-access-token", [], async (_event, owner) => {
+  handle("joty:auth-get-state", [], () => desktopAuthState());
+  handle("joty:auth-get-access-token", [], async (event, owner) => {
     if (!owner || owner !== currentOwner()) throw new Error("The signed-in account changed.");
+    const capture = senderKind(event) === "capture";
+    if (capture) requireCaptureAdmitted(owner);
     const result = await auth.getAccessToken();
     if (owner !== currentOwner()) throw new Error("The signed-in account changed.");
+    if (capture) requireCaptureAdmitted(owner);
     return result;
+  });
+  handle("joty:auth-set-admission", ["main"], (_event, owner, next) => {
+    if (!owner || owner !== currentOwner()) return;
+    if (next?.status !== "admitted" && next?.status !== "denied") {
+      throw new Error("Invalid admission state.");
+    }
+    const error =
+      next.status === "denied"
+        ? typeof next.error === "string" && next.error.trim()
+          ? next.error.slice(0, 500)
+          : "Joty access could not be checked. Try again."
+        : null;
+    if (
+      admission?.owner === owner &&
+      admission.status === next.status &&
+      admission.error === error
+    ) {
+      return;
+    }
+    admission = { owner, status: next.status, error };
+    if (next.status === "denied") captureRelay.reset();
+    if (next.status === "admitted") scheduleCaptureWarm(0);
+    notifyCaptureAuth();
   });
   handle("joty:auth-sign-in", ["main"], (_event, returnTo) => auth.signIn(returnTo));
   // The local state event already returns the renderer to the landing page.
@@ -1639,15 +1735,24 @@ function registerIpc() {
 
   // Sealed sheets.
   handle("joty:sealed-has-legacy", ["main"], () => sealedProfiles.hasLegacy());
-  handle("joty:sealed-read", ["main"], (_event, owner, namespace) =>
-    sealedProfiles.get(owner, namespace).read(),
-  );
-  handle("joty:sealed-write", ["main"], (_event, payload, owner, namespace) =>
-    sealedProfiles.get(owner, namespace).write(payload),
-  );
+  handle("joty:sealed-read", ["main"], (_event, owner, namespace) => {
+    const store = sealedProfiles.get(owner, namespace);
+    if (!isAdmitted(owner)) {
+      throw new Error(currentAdmission(owner)?.error || "Sign in to the main Joty window first.");
+    }
+    return store.read();
+  });
+  handle("joty:sealed-write", ["main"], (_event, payload, owner, namespace) => {
+    const store = sealedProfiles.get(owner, namespace);
+    if (!isAdmitted(owner)) {
+      throw new Error(currentAdmission(owner)?.error || "Sign in to the main Joty window first.");
+    }
+    return store.write(payload);
+  });
 
   // Screen clip and OCR.
   handle("joty:screen-clip", [], async (event) => {
+    if (senderKind(event) === "capture") requireCaptureAdmitted();
     if (clipping) throw new Error("A screen clip is already in progress.");
     const sender = BrowserWindow.fromWebContents(event.sender);
     clipping = true;
@@ -1667,7 +1772,8 @@ function registerIpc() {
       clipping = false;
     }
   });
-  handle("joty:ocr", [], (_event, png) => {
+  handle("joty:ocr", [], (event, png) => {
+    if (senderKind(event) === "capture") requireCaptureAdmitted();
     if (!(png instanceof Uint8Array) || png.length > 64 * 1024 * 1024)
       throw new Error("Invalid image.");
     return ocrPng(Buffer.from(png.buffer, png.byteOffset, png.byteLength));
@@ -1676,10 +1782,12 @@ function registerIpc() {
   // Quick capture window.
   handle("joty:capture-done", ["capture"], () => hideCapture());
   handle("joty:capture-show", ["main"], () => showCapture());
-  handle("joty:capture-request", ["capture"], (_event, owner, action) =>
-    captureRelay.request(owner, action),
-  );
+  handle("joty:capture-request", ["capture"], (_event, owner, action) => {
+    requireCaptureAdmitted(owner);
+    return captureRelay.request(owner, action);
+  });
   handle("joty:capture-listen", ["main"], (event, owner) => {
+    if (owner && !isAdmitted(owner)) return;
     captureRelay.listen(event.senderFrame, owner);
     // Sign-in can finish after the initial navigation.
     if (owner) scheduleCaptureWarm(0);
@@ -1793,6 +1901,7 @@ function registerAppEvents() {
   app.on("before-quit", () => {
     isQuitting = true;
     clearTimeout(captureWarmTimer);
+    admission = null;
     captureRelay.reset();
     log.info("quitting");
     persistWindowState();

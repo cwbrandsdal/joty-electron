@@ -66,7 +66,11 @@ test("preload coalesces concurrent auth getState IPCs for main and capture and r
           rejectFirst = rej;
         });
       }
-      return Promise.resolve({ status: "signed-in", user: { id: "alice", email: "a@x" }, error: null });
+      return Promise.resolve({
+        status: "signed-in",
+        user: { id: "alice", email: "a@x" },
+        error: null,
+      });
     });
     try {
       const p1 = ctx.exposed.auth.getState();
@@ -106,5 +110,53 @@ test("captureBridge lets pushed onState win over a slow initial getState reply",
     assert.deepEqual(ctx.exposed.auth.peekState(), bob);
   } finally {
     ctx.cleanup();
+  }
+});
+
+test("preload exposes setAdmission only on main and delivers pushed or refreshed admission to capture", async () => {
+  const calls = [];
+  const mainCtx = loadPreload("main", (channel, ...args) => {
+    calls.push([channel, ...args]);
+    return Promise.resolve(null);
+  });
+  try {
+    await mainCtx.exposed.auth.setAdmission("alice", { status: "admitted", error: null });
+    assert.deepEqual(calls, [
+      ["joty:auth-set-admission", "alice", { status: "admitted", error: null }],
+    ]);
+  } finally {
+    mainCtx.cleanup();
+  }
+
+  let getCount = 0;
+  const initial = {
+    status: "signed-in",
+    user: { id: "alice", email: "a@x" },
+    error: null,
+    admission: null,
+  };
+  const refreshed = {
+    ...initial,
+    admission: { status: "admitted", error: null },
+  };
+  const captureCtx = loadPreload("capture", (channel) => {
+    if (channel !== "joty:auth-get-state") return Promise.resolve(null);
+    getCount++;
+    return Promise.resolve(getCount === 1 ? initial : refreshed);
+  });
+  try {
+    assert.equal(captureCtx.exposed.auth.setAdmission, undefined);
+    assert.deepEqual(await captureCtx.exposed.auth.getState(), initial);
+    const denied = {
+      ...initial,
+      admission: { status: "denied", error: "You need an invitation to use Joty." },
+    };
+    captureCtx.emit("joty:auth-state", denied);
+    assert.deepEqual(captureCtx.exposed.auth.peekState(), denied);
+    // An explicit getState() without an intervening push refreshes cached state.
+    assert.deepEqual(await captureCtx.exposed.auth.getState(), refreshed);
+    assert.deepEqual(captureCtx.exposed.auth.peekState(), refreshed);
+  } finally {
+    captureCtx.cleanup();
   }
 });

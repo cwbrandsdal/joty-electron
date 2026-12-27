@@ -4,9 +4,8 @@ Joty is a desktop notes app for fast, keyboard-first note capture and organizati
 
 ## Account Access
 
-Joty uses the shared MTN Auth single sign-on (powered by WorkOS AuthKit). Create an account at
-[MTN Auth](https://mtnauth.com) before opening the app, then sign in with that same account from
-the Joty welcome screen.
+Joty uses the shared MTN Auth single sign-on (powered by WorkOS AuthKit). Sign in from the
+welcome screen with the [MTN Auth](https://mtnauth.com) account invited to your Joty workspace.
 
 ## Install
 
@@ -73,17 +72,24 @@ Sign-in is owned by the Electron main process (`electron/auth.cjs`), not the ren
 
 Notes are local-first (see joty-web `docs/architecture.md`): edits, pins, archiving, deletes,
 tags and folder moves are saved locally and synced in the background, a complete copy of your
-notes is kept for offline search and quick-open, the last-known notes render before the network
-answers, and quick capture works offline.
+notes is kept for offline search and quick-open, and the last-known notes render after admission
+while sync runs in the background. Quick capture works offline for a previously admitted profile.
 
 ## Startup and Offline Use
 
 The desktop shell and the sibling web renderer must be built from compatible
-revisions. The main window selects the signed-in account's local profile before
-loading the notes route. It owns the library, unsynced edits and outgoing writes.
-Switching accounts stops requests for the old profile and reloads the main window
-after saving local edits. The original account keeps its existing storage names.
-Other accounts get separate stores. Unidentified local data stays unclaimed.
+revisions. On the main window, `DesktopAuthProvider` verifies Joty workspace
+admission (`/api/me` with `X-Joty-Admission: 1`, or a previously verified
+offline marker for that account when the network or token service is
+unreachable) before claiming local storage, starting sync diagnostics, loading
+the notes route, or reporting admission to the main process. Unadmitted
+accounts never claim storage ownership or open the workspace, while explicit
+`403`/`503` refusals preserve existing local data. The main window owns the
+library, unsynced edits and outgoing writes. Switching accounts or signing out
+stops requests for the old profile, clears main-process admission and the
+capture relay, and reloads the main window after saving local edits. The
+original account keeps its existing storage names. Other accounts get separate
+stores. Unidentified local data stays unclaimed.
 
 ## Defaults & Diagnostics
 
@@ -258,12 +264,19 @@ The desktop side of phase 1 ("stop the leaks") of the secrets design (joty-work
   files are written atomically, with the previous copy kept as `.bak`. Reads and writes
   require OS encryption.
 - **Capture slip** uses a separate `capture.html` entry point. It warms when the signed-in
-  page loads or the main window registers its capture listener. Pressing the hotkey earlier
-  opens it on demand. The reusable 760 × 360 window appears at the top of the display under
-  the cursor and hides on blur, Esc or a successful jot. Chromium can throttle it while hidden.
-  You can type while the library opens. The slip holds a draft for the current account and
-  asks the main window for destinations and saves. Closing the slip during a save keeps the
-  pending operation alive. The relay never replays a write after the main window reloads.
+  page loads, admission succeeds, or the main window registers its capture listener.
+  Pressing the hotkey or opening `joty://capture` earlier opens it on demand. The main
+  process attaches the main window's admission result to auth state updates so the slip
+  stays gated (showing `Opening Joty…` while pending, or the refusal message when denied)
+  with zero network or IndexedDB activity of its own; capture relay requests, capture-side
+  screen clip/OCR, sealed storage reads/writes, and workspace deep links (`joty://note/<id>`,
+  `joty://new`) all fail closed in the main process until the signed-in account is admitted.
+  The reusable 760 × 360 window appears at the top of the display under the cursor and
+  hides on blur, Esc or a successful jot. Chromium can throttle it while hidden. Once
+  admitted, you can type while the library opens. The slip holds a draft for the current
+  account and asks the main window for destinations and saves. Closing the slip during a
+  save keeps the pending operation alive. The relay never replays a write after the main
+  window reloads.
 - **Screen clip** (`platform.screenClip()`): Joty's windows hide, the display under the cursor is
   captured, and a full-screen overlay lets you drag a region (Esc or right-click cancels). The
   crop comes back as PNG with OCR text. An empty string records a completed OCR attempt
@@ -338,6 +351,12 @@ npm run dist:win
 The packaged Windows build is written to `release/`.
 
 ## Releases & CI
+
+For a change spanning both repositories, push matching `paired/<name>` branches to
+joty-web and joty-electron, in that order. CI for an in-repository desktop PR with
+this prefix checks out the matching renderer branch. Keep that branch available for
+the desktop checks. Merge the renderer first. Other PRs, builds on `main`, and
+releases continue to use the default renderer branch.
 
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, which checks out **both** repos,
 builds, and publishes the installer to GitHub Releases. Cross-repo access uses the

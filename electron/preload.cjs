@@ -212,6 +212,7 @@ const api = {
   auth: {
     getState: getAuthState,
     getAccessToken: (owner) => invoke("joty:auth-get-access-token", owner),
+    setAdmission: (owner, state) => invoke("joty:auth-set-admission", owner, state),
     signIn: (returnTo) => invoke("joty:auth-sign-in", returnTo),
     signOut: () => invoke("joty:auth-sign-out"),
     onState: (callback) => subscribe("joty:auth-state", callback),
@@ -249,30 +250,29 @@ const api = {
 
 function captureBridge() {
   // Start the state request while the renderer parses its bundle. A pushed
-  // account switch always wins over a late initial reply.
+  // state change always wins over an in-flight getState reply.
   const { getState, getAccessToken, onState } = api.auth;
   let state = null;
+  let pushSeq = 0;
   let initialPending = null;
   onState((next) => {
+    pushSeq++;
     state = next;
     initialPending = null;
   });
-  const initial = getState()
-    .then((value) => {
-      state ??= value;
+  const fetchState = () => {
+    const seq = pushSeq;
+    return getState().then((value) => {
+      if (pushSeq === seq) state = value;
       return state;
-    })
-    .finally(() => {
-      if (initialPending === initial) initialPending = null;
     });
+  };
+  const initial = fetchState().finally(() => {
+    if (initialPending === initial) initialPending = null;
+  });
   initialPending = initial;
   void initial.catch(() => {});
-  const sharedGetState = () =>
-    initialPending ??
-    getState().then((value) => {
-      state ??= value;
-      return state;
-    });
+  const sharedGetState = () => initialPending ?? fetchState();
   const { request, done, close, onShow, onHide } = api.capture;
   return {
     window: "capture",

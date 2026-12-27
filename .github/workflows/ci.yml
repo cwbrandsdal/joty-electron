@@ -22,8 +22,12 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: cwbrandsdal/joty-web
+          # In-repo paired changes test both branches together. Ordinary PRs
+          # and pushes to main use the web repository's default branch.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'paired/') && github.head_ref || '' }}
           path: joty-web
           ssh-key: ${{ secrets.JOTY_WEB_SSH_KEY }}
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v4

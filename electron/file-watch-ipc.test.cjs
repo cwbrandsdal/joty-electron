@@ -7,10 +7,8 @@ const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
-const Module = require("node:module");
-const { EventEmitter } = require("node:events");
+const { createMainPreloadHarness } = require("../scripts/fixtures/ipc-harness.cjs");
 
-const ELECTRON_DIR = __dirname;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function mkTmp(t, prefix) {
@@ -30,310 +28,29 @@ async function waitFor(pred, timeoutMs = 4000, stepMs = 15) {
 }
 
 function createMainAndPreloadHarness(t, args = [], overrides = {}) {
-  const userDataDir = mkTmp(t, "joty-ipc-userdata-");
-  const handlers = new Map();
-  const windows = [];
-  const ipcRendererEmitter = new EventEmitter();
-  let exposedApi = null;
   // Optionally hold incoming main->renderer watch messages to simulate in-flight IPC races.
   let holdWatchIpc = false;
   const heldWatchIpc = [];
-  const sentRaw = [];
-
-  class FakeWebContents extends EventEmitter {
-    constructor(win) {
-      super();
-      this.win = win;
-      this.url = "";
-      this.destroyed = false;
-      this.mainFrame = {
-        get url() {
-          return win.webContents.url;
-        },
-        send: (ch, payload) => this.send(ch, payload),
-      };
-      this.session = { addWordToSpellCheckerDictionary: () => {}, isPersistent: () => true };
-    }
-    isDestroyed() {
-      return this.destroyed;
-    }
-    send(channel, payload) {
-      sentRaw.push({ channel, payload });
+  const env = createMainPreloadHarness(t, {
+    args,
+    overrides,
+    loadPreload: true,
+    onSend(channel, payload) {
       if (channel === "joty:files-watch-event" && holdWatchIpc) {
         heldWatchIpc.push({ channel, payload });
-        return;
+        return false;
       }
-      ipcRendererEmitter.emit(channel, {}, payload);
-    }
-    getURL() {
-      return this.url;
-    }
-    setZoomFactor() {}
-    setBackgroundThrottling(value) {
-      this.throttled = value;
-    }
-    focus() {}
-    setWindowOpenHandler() {}
-    toggleDevTools() {}
-  }
-
-  class FakeBrowserWindow extends EventEmitter {
-    constructor(opts) {
-      super();
-      this.opts = opts;
-      this.visible = opts.show !== false;
-      this.minimized = false;
-      this.maximized = false;
-      this.focused = false;
-      this.destroyed = false;
-      this.bounds = { x: 0, y: 0, width: 1280, height: 800 };
-      this.webContents = new FakeWebContents(this);
-      windows.push(this);
-    }
-    static getAllWindows() {
-      return windows.filter((w) => !w.destroyed);
-    }
-    static fromWebContents(wc) {
-      return wc.win;
-    }
-    isDestroyed() {
-      return this.destroyed;
-    }
-    isVisible() {
-      return this.visible;
-    }
-    isMinimized() {
-      return this.minimized;
-    }
-    isMaximized() {
-      return this.maximized;
-    }
-    isFocused() {
-      return this.focused;
-    }
-    show() {
-      this.visible = true;
-      this.emit("show");
-    }
-    hide() {
-      this.visible = false;
-      this.emit("hide");
-    }
-    minimize() {
-      this.minimized = true;
-      this.emit("minimize");
-    }
-    restore() {
-      this.minimized = false;
-      this.emit("restore");
-    }
-    maximize() {
-      this.maximized = true;
-    }
-    focus() {
-      this.focused = true;
-      this.emit("focus");
-    }
-    moveTop() {}
-    setBounds(b) {
-      this.bounds = { ...b };
-    }
-    getBounds() {
-      return this.bounds;
-    }
-    getNormalBounds() {
-      return this.bounds;
-    }
-    setTitleBarOverlay() {}
-    setBackgroundMaterial() {}
-    setBackgroundColor() {}
-    loadURL(url) {
-      this.webContents.url = url;
-      return Promise.resolve();
-    }
-    close() {
-      this.destroyed = true;
-      this.webContents.destroyed = true;
-      this.emit("closed");
-    }
-    destroy() {
-      this.destroyed = true;
-      this.webContents.destroyed = true;
-      this.webContents.emit("destroyed");
-      this.emit("closed");
-    }
-  }
-
-  const app = new EventEmitter();
-  app.isPackaged = false;
-  app.requestSingleInstanceLock = () => true;
-  app.getVersion = () => "2.3.0-test";
-  app.getPath = () => userDataDir;
-  app.getAppPath = () => userDataDir;
-  let protocolHandler;
-  app.setAsDefaultProtocolClient = () => true;
-  app.setLoginItemSettings = () => {};
-  app.addRecentDocument = () => {};
-  app.whenReady = () => Promise.resolve();
-  app.quit = () => {
-    app.emit("before-quit");
-    app.emit("will-quit");
-  };
-
-  const getMain = () => windows.find((w) => w.opts.title === "Joty" && !w.isDestroyed());
-  const getCapture = () => windows.find((w) => w.opts.title === "Joty capture" && !w.isDestroyed());
-
-  const ipcMain = {
-    handle(channel, fn) {
-      handlers.set(channel, fn);
     },
-    on() {},
-    removeListener() {},
-  };
-
-  async function invokeMain(channel, ...args) {
-    const win = getMain();
-    const fn = handlers.get(channel);
-    assert.ok(fn, `Missing IPC handler ${channel}`);
-    return fn({ sender: win.webContents, senderFrame: win.webContents.mainFrame }, ...args);
-  }
-
-  const ipcRenderer = {
-    invoke: (channel, ...args) => invokeMain(channel, ...args),
-    on: (channel, listener) => ipcRendererEmitter.on(channel, listener),
-    removeListener: (channel, listener) => ipcRendererEmitter.removeListener(channel, listener),
-    listenerCount: (channel) => ipcRendererEmitter.listenerCount(channel),
-  };
-
-  const mockElectron = {
-    app,
-    BrowserWindow: FakeBrowserWindow,
-    Menu: {
-      setApplicationMenu: () => {},
-      buildFromTemplate: (tmpl) => ({ tmpl, popup: () => {} }),
-    },
-    Tray: class FakeTray extends EventEmitter {
-      setToolTip() {}
-      setContextMenu() {}
-    },
-    ipcMain,
-    ipcRenderer,
-    contextBridge: {
-      exposeInMainWorld: (_name, api) => {
-        exposedApi = api;
-      },
-    },
-    webUtils: { getPathForFile: () => "" },
-    shell: { openExternal: async () => {}, showItemInFolder: () => {} },
-    dialog: {
-      showOpenDialog: async () => ({ canceled: true, filePaths: [] }),
-      showMessageBoxSync: () => 1,
-    },
-    globalShortcut: {
-      register: () => true,
-      isRegistered: () => false,
-      unregister: () => {},
-      unregisterAll: () => {},
-    },
-    nativeImage: {
-      createFromPath: () => ({ isEmpty: () => true }),
-      createEmpty: () => ({}),
-      createFromBuffer: () => ({ isEmpty: () => false, getSize: () => ({ width: 1, height: 1 }) }),
-    },
-    protocol: {
-      registerSchemesAsPrivileged: () => {},
-      handle: (_, fn) => {
-        protocolHandler = fn;
-      },
-    },
-    screen: {
-      getCursorScreenPoint: () => ({ x: 100, y: 100 }),
-      getDisplayNearestPoint: () => ({
-        id: 1,
-        bounds: { x: 0, y: 0, width: 1920, height: 1080 },
-        workArea: { x: 0, y: 0, width: 1920, height: 1040 },
-        scaleFactor: 1,
-      }),
-      getAllDisplays: () => [
-        {
-          id: 1,
-          bounds: { x: 0, y: 0, width: 1920, height: 1080 },
-          workArea: { x: 0, y: 0, width: 1920, height: 1040 },
-          scaleFactor: 1,
-        },
-      ],
-    },
-    clipboard: { readText: () => "", writeText: () => {}, clear: () => {} },
-    safeStorage: {
-      isEncryptionAvailable: () => false,
-      encryptString: (s) => Buffer.from(s),
-      decryptString: (b) => b.toString("utf8"),
-    },
-    powerMonitor: new EventEmitter(),
-    desktopCapturer: { getSources: async () => [] },
-  };
-
-  // Capture main.cjs startup timers (e.g. 5s sweepTempFiles) so node --test exits immediately.
-  const bootTimers = [];
-  const origSetTimeout = global.setTimeout;
-  const origArgv = process.argv;
-  const origLoad = Module._load;
-  const origWindow = global.window;
-
-  global.setTimeout = function (fn, delay, ...rest) {
-    const handle = origSetTimeout.call(this, fn, delay, ...rest);
-    if (delay === 5000) {
-      handle.unref?.();
-      bootTimers.push(handle);
-    }
-    return handle;
-  };
-  process.argv = ["electron.exe", ".", "--joty-version=2.3.0-test", "--joty-window=main", ...args];
-  global.window = {
-    location: { origin: "http://127.0.0.1:39173" },
-    dispatchEvent: () => true,
-  };
-  Module._load = function (request) {
-    if (request === "electron") return mockElectron;
-    if (Object.hasOwn(overrides, request)) return overrides[request];
-    return origLoad.apply(this, arguments);
-  };
-
-  for (const key of Object.keys(require.cache)) {
-    if (key.startsWith(ELECTRON_DIR)) delete require.cache[key];
-  }
-  require(path.join(ELECTRON_DIR, "main.cjs"));
-  require(path.join(ELECTRON_DIR, "preload.cjs"));
-
-  t.after(() => {
-    app.emit("before-quit");
-    app.emit("will-quit");
-    for (const h of bootTimers) clearTimeout(h);
-    global.setTimeout = origSetTimeout;
-    Module._load = origLoad;
-    process.argv = origArgv;
-    if (origWindow === undefined) delete global.window;
-    else global.window = origWindow;
-    for (const key of Object.keys(require.cache)) {
-      if (key.startsWith(ELECTRON_DIR)) delete require.cache[key];
-    }
   });
 
   return {
-    api: exposedApi,
-    loadApp: (pathname) => protocolHandler({ url: `app://joty${pathname}` }),
-    app,
-    getCapture,
-    ipcRenderer,
-    getMain,
-    invokeMain,
-    sentRaw,
+    ...env,
     setHoldWatchIpc(flag) {
       holdWatchIpc = flag;
     },
     flushHeldWatchIpc() {
       const pending = heldWatchIpc.splice(0);
-      for (const msg of pending) ipcRendererEmitter.emit(msg.channel, {}, msg.payload);
+      for (const msg of pending) env.emitToMain(msg.channel, msg.payload);
       return pending;
     },
   };
@@ -384,6 +101,7 @@ test("a signed-in launch warms the slip on load without waiting for the library"
   win.webContents.emit("did-finish-load");
   const slip = await waitFor(env.getCapture, 1100);
   assert.equal(slip.isVisible(), false);
+  await env.invokeMain("joty:auth-set-admission", "example-owner", { status: "admitted" });
   await env.invokeMain("joty:capture-listen", "example-owner");
   await env.invokeMain("joty:capture-show");
   slip.webContents.emit("did-finish-load");
@@ -432,15 +150,6 @@ test("a blur and a second clip during OCR leave the pending capture visible", as
   assert.equal((await clip).text, "Example");
   win.emit("blur");
   assert.equal(win.isVisible(), false);
-});
-
-test("finishing a slow main load does not postpone an earlier capture warmup", async (t) => {
-  const env = createMainAndPreloadHarness(t);
-  const win = await waitFor(() => env.getMain());
-  await env.invokeMain("joty:capture-listen", "example-owner");
-  win.webContents.emit("did-finish-load");
-  await waitFor(env.getCapture, 1100);
-  assert.equal(env.getCapture().isVisible(), false);
 });
 
 test("login hides only the initial window and a user activation shows a recreated window", async (t) => {

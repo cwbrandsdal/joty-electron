@@ -46,11 +46,18 @@ export interface DesktopAuthUser {
   profilePictureUrl?: string | null;
 }
 
+export interface DesktopAdmissionState {
+  status: "admitted" | "denied";
+  error: string | null;
+}
+
 export interface DesktopAuthState {
   status: "signed-in" | "signed-out";
   user: DesktopAuthUser | null;
   /** Why the last sign-in failed or the session ended; null when fine. */
   error: string | null;
+  /** Joty admission result reported by the main renderer for this signed-in user. */
+  admission?: DesktopAdmissionState | null;
 }
 
 export interface DesktopAccessToken {
@@ -63,6 +70,7 @@ export interface DesktopAccessToken {
 export interface DesktopAuthApi {
   getState: () => Promise<DesktopAuthState>;
   getAccessToken: (owner: string) => Promise<DesktopAccessToken>;
+  setAdmission: (owner: string, state: DesktopAdmissionState) => Promise<void>;
   signIn: (returnTo?: string) => Promise<void>;
   signOut: () => Promise<void>;
   onState: (callback: (state: DesktopAuthState) => void) => () => void;
