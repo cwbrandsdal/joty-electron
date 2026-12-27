@@ -10,6 +10,7 @@
 /* global window, document, getComputedStyle */
 import { _electron } from "../../joty-web/node_modules/@playwright/test/index.mjs";
 import { MockApi } from "../../joty-web/e2e/mock-api.ts";
+import electronExe from "electron";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, writeFile, readFile, appendFile, rm, readdir } from "node:fs/promises";
@@ -21,7 +22,6 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("..", import.meta.url));
 /** The app reports the version in package.json (a release bumps it). */
 const version = JSON.parse(await readFile(path.join(root, "package.json"), "utf8")).version;
-const electronExe = path.join(root, "node_modules/electron/dist/electron.exe");
 const fixture = path.join(root, "scripts/fixtures/smoke-main.cjs");
 const shots = process.env.JOTY_SMOKE_SHOTS ?? null;
 const mockClipboard = process.env.JOTY_SMOKE_CLIPBOARD === "mock";

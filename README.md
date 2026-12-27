@@ -328,7 +328,9 @@ with the shared API client.
   alone: the main process gets an in-memory clipboard (Copy diagnostics is still checked) and the
   secret-clipboard check, which needs the real one, is skipped. Set `JOTY_SMOKE_HOTKEYS=mock`
   to test shortcut registration without claiming system shortcuts. Remove `ELECTRON_RUN_AS_NODE`
-  from the environment first.
+  from the environment first. On a clean install the smoke test uses Electron's
+  package to resolve the executable. The first run needs a cached or downloadable
+  Electron binary for the locked version.
 
 ## WorkOS Redirect URIs
 
